@@ -1,0 +1,195 @@
+# An MPU for the Cortex-M cores
+
+**Status: proposed, 2026-12-28. Nothing is implemented.**
+
+**Goal:** firmware that uses the memory protection unit (MPU) should fault in
+Cooja-NG where it would fault on the chip. Today the MPU registers read as
+zero and writes to them are ignored, so protected firmware runs, but nothing
+is protected.
+
+Two things need it now, both in Contiki-NG:
+
+- a stack guard and non-executable RAM, which so far run only in QEMU, without
+  a radio or a network;
+- a sandbox that runs compiled code unprivileged, with the MPU around it.
+
+Zephyr and RIOT gain as well. Their bundled images already program the MPU.
+
+## What must not change
+
+- **Firmware that leaves the MPU off runs at the same speed**, within the
+  noise of `arm-bench`, and gives byte-identical output
+  (`tools/check-baseline.sh`).
+- **The JIT and the interpreter give the same result**, with the MPU on or off.
+
+## What is there today
+
+| Part | State |
+|---|---|
+| Precise faults | Done for BusFault and SecureFault: the instruction is undone and the frame names it (`arm_insn_undo`) |
+| One check per data access | Done for TrustZone: `arm_tz_blocks()` starts every `mem_*` helper |
+| Check of instruction fetches | Done for Non-secure code, with a cached address window (`fetch_ok_base`) |
+| MemManage, UsageFault | Never raised |
+| `SVC` | Does nothing |
+| `CONTROL.nPRIV` | Stored only with TrustZone, and has no effect |
+| `MSPLIM`, `PSPLIM` | Stored, not enforced |
+| Stacking on exception entry | Never refused |
+| JIT | Accesses SRAM directly, without a check. It is not used for Non-secure code |
+
+Most of the work is therefore in the faults and privileges around the MPU, not
+in the region check itself.
+
+## Design
+
+### One flag for all checks
+
+`arm_tz_blocks()` costs one predicted branch today, on
+`!tz_enabled || secure`. Replace that condition with one field:
+
+```c
+access_checked = (tz_enabled && !secure) || mpu_on;
+```
+
+The helper then calls the TrustZone check, the MPU check or both. Four places
+use the flag:
+
+1. the data accesses, in the `mem_*` helpers;
+2. the instruction fetch;
+3. `arm_step()`, which uses the JIT only while the flag is clear;
+4. the snapshot for precise faults, which also stays on for a bus-side check.
+
+With the MPU off, no branch is added. The flag changes only in the
+interpreter: a compiled block leaves on any store outside SRAM, and has no
+`MSR`, exception entry or exception return. So the flag cannot change inside a
+block.
+
+Idle skipping is refused while the flag is set, as it is with TrustZone.
+
+### The region check
+
+A new file, `src/arm/arm_mpu.c`, answers one question: may this address be
+read, written or executed, at this privilege? It handles both versions:
+
+| | ARMv7-M (M3, M4) | ARMv8-M (M33) |
+|---|---|---|
+| Regions | power-of-two size, subregions | start and end, in steps of 32 bytes |
+| Two regions match | the highest number decides | fault |
+| No region matches | privileged code gets the default map if `PRIVDEFENA` is set, otherwise fault | the same |
+
+The rest is common to both:
+
+- The MPU does not apply in HardFault and NMI, or with `FAULTMASK` set, unless
+  `HFNMIENA` is set.
+- The system registers at `0xE0000000` are never refused by the MPU, and never
+  executable.
+- The default map is not executable for peripherals.
+- The MPU applies to the core's own accesses only: not to DMA, the FLPR, the
+  GDB stub or the fetch of an exception vector. These already use
+  `arm_read32()` instead of the `mem_*` helpers.
+
+To avoid looking through all regions for every access, the answer is cached as
+an address window where it cannot change: one for fetches, one for reads and
+one for writes. A window is dropped when the regions, the privilege, the
+security state or the execution priority changes.
+
+The CC2538, nRF52840 and CC13x2 get 8 regions. The number on the nRF54L15 must
+be read from `MPU_TYPE` on a board. Until then, use 8.
+
+With TrustZone there are two MPUs, one for each security state. Both are
+stored and checked from the start, since a split image programs its own.
+
+### Faults
+
+- **MemManage** for a refused access: `DACCVIOL` with the address in `MMFAR`,
+  or `IACCVIOL` for a fetch.
+- **Stacking:** if the frame cannot be written on exception entry, set
+  `MSTKERR` and take MemManage. If it cannot be read on return, set
+  `MUNSTKERR`. This is how a stack guard is usually hit in an interrupt.
+- **Stack limit** (ARMv8-M): an instruction that moves the stack pointer below
+  the limit gives a UsageFault with `STKOF`. If exception entry would do so,
+  no frame is written there.
+- **Escalation** to HardFault follows the rule already written for BusFault,
+  moved to a shared function.
+- **Reset** turns the MPU off and clears the limits.
+
+### Privilege
+
+`CONTROL.nPRIV` gets its meaning on all cores: in Thread mode, unprivileged
+code is checked as such by the MPU, cannot change `CONTROL` or the interrupt
+masks, and gets a BusFault for the system registers. `SVC` raises SVCall.
+
+## Performance with the MPU on
+
+The first version runs in the interpreter whenever the MPU is on. Measured
+with JIT off and on (Apple silicon, clang; other work was running, so read it
+as approximate):
+
+| Workload | JIT off | JIT on |
+|---|---:|---:|
+| 3-node RPL-UDP, CC2538 | 222x real time | 235x |
+| 3-node RPL-UDP, nRF52840 | 421x | 403x |
+| 3-node RPL-UDP, nRF54L15 | 653x | 616x |
+| `zephyr-echo` | 61x | 57x |
+| `arm-bench` `fw-zephyr-sync` | 169 MIPS | 840 MIPS |
+
+Network simulations hardly gain from the JIT, so they lose little. Firmware
+that computes all the time does: the Zephyr benchmark would run at a fifth of
+the speed. That matters because Zephyr turns the MPU on by itself.
+
+These numbers do not include the cost of the MPU check, which does not exist
+yet.
+
+If this turns out to be a problem, the JIT could compare against the cached
+read and write windows instead of the whole SRAM. That adds a load to every
+compiled access, so it is left out until a real workload needs it.
+
+## Not included
+
+- BusFaults for addresses where there is no memory; they read as zero today.
+- Memory attributes (cacheable, shareable). They are stored and read back.
+  Wrong ones can break firmware on the chip and will not here.
+- `LDRT` and `STRT` as unprivileged accesses from privileged code.
+- UsageFaults other than `STKOF`, such as undefined instructions.
+- The MPU part of the `TT` instruction's answer.
+- The cost in cycles of a fault, beyond a normal exception entry.
+
+## Steps
+
+Each step is a change of its own, with tests, and passes the baseline check.
+
+1. **Faults and privilege.** `SVC`, `CONTROL.nPRIV`, and the shared code for
+   taking a fault. Useful without the MPU.
+2. **MPU for ARMv7-M.** The flag, the registers, data and fetch checks. Gate:
+   `arm-bench` against main, one benchmark at a time, with clang and gcc.
+3. **Faults while stacking.**
+4. **ARMv8-M.** Its region rules, the two MPUs, and the stack limits.
+5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
+   its stack, reboots, reports the fault and joins the network again; and the
+   same firmware without the overflow. The CC2538 needs its watchdog first: it
+   is only a stub today, so firmware that reboots through it hangs.
+
+## Validation
+
+- **`arm-correctness`:** a table of cases for each version: permissions by
+  privilege, overlap, subregions, region edges, unaligned accesses across an
+  edge, the default map, and the exceptions listed above. Each test must fail
+  when the rule it covers is broken on purpose.
+- **QEMU, as a cross-check:** Contiki-NG's `tests/26-cortex-m-faults` passes
+  there on M3, M4 and M33. The same cases built for our boards should give the
+  same fault, address and PC. QEMU is a model too, so it does not settle a
+  disagreement.
+- **Hardware decides**, as for TrustZone: capture the fault registers and the
+  frame once on an nRF54L15 and an M3 or M4 board, and compare with those.
+- **Baseline:** the bundled Zephyr and RIOT images are the main risk. They
+  turn the MPU on today without effect. If one of them now faults, find out
+  whether the firmware or the model is wrong before changing either.
+
+## Decisions to make
+
+1. **On by default?** Recommended: yes, since the chip has it. Add
+   `CSIM_ARM_MPU=0` to turn it off, as `CSIM_ARM_JIT=0` does for the JIT, to
+   find out quickly whether the MPU causes a difference.
+2. **Interpreter only while the MPU is on?** Recommended: yes, for the first
+   version, given the numbers above.
+3. **CC2538 watchdog in this work?** Recommended: yes, as a separate change
+   before step 5.
