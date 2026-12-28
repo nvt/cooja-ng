@@ -997,7 +997,6 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
         return;
     }
     arm_idle_drop(cpu, ARM_IDLE_WHY_RESET);
-    cpu->reset_pending = false;
     cpu->demcr = 0;
     cpu->dwt_ctrl = 0;
     cpu->dwt_cyccnt_base = cpu->cycles;
@@ -1005,6 +1004,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
      * before the queue head is dropped below, and the NVIC/SysTick state
      * the firmware will re-program on the way back up. */
     if (cpu->reset_hook) cpu->reset_hook(cpu->reset_hook_user);
+    cpu->reset_pending = false;   /* the hook can tell a requested reset */
     /* Drop compiled blocks: a reset may follow a fresh ELF load (tz-boot
      * loads two images into one CPU), so cached code could describe
      * bytes that are no longer there.  Flash the firmware itself programs
@@ -1542,6 +1542,8 @@ void arm_cpu_power_transition(arm_cpu_t *cpu) {
      * and its WFI or WFE is speculative (the real core sleeps later, or
      * not at all).  Reported, it stamped a sleep at the dry run's time. */
     if (cpu->idle.state == ARM_IDLE_DRY) return;
+    if (cpu->sleep_hook)
+        cpu->sleep_hook(cpu->sleep_hook_user, cpu->cpu_off);
     if (cpu->power_callback)
         cpu->power_callback(cpu->power_user, cpu->cpu_off ? 6 /* SIM_CPU_MODE_SLEEP */ : 0);
 }

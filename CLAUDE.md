@@ -646,7 +646,7 @@ scheduling policy is the one documented deferral. **The staged refactor
 | `cc2538_sys_ctrl.c` | System control: clock config, OSC32K selection |
 | `cc2538_ioc.c` | IO Controller: pin mux, pad configuration |
 | `cc2538_rfcore.c` | RF Core: 802.15.4 TX/RX, FFSM address registers, RFRND |
-| `cc2538_sleeptimer.c` | Sleep Timer: 32kHz counter, compare match interrupts |
+| `cc2538_sleeptimer.c` | Sleep Timer: 32kHz counter, compare match interrupts; the watchdog (`WDCTL`), paused in PM1-PM3 through `arm_cpu_t.sleep_hook` |
 | `nrf52840_soc.c` | nRF52840 SoC bundle: CLOCK/RTC/TIMER/UARTE/RADIO (EasyDMA)/RNG/TEMP/FICR |
 | `nrf54l15_soc.c` | nRF54L15 SoC bundle: GRTC/DPPI/RADIO/EGU/TIMER/UARTE/FICR, **GPIO P0-P2**, and the **VPR/SPU FLPR-launch registers** (CPURUN/INITPC + SECATTR gate) |
 

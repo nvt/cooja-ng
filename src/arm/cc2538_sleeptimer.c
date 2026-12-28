@@ -1,5 +1,5 @@
 /*
- * CC2538 Sleep Timer (part of SMWDTHROSC module at 0x400D5000)
+ * CC2538 Sleep Timer and watchdog (SMWDTHROSC module at 0x400D5000)
  *
  * 32-bit up-counter running at 32,768 Hz with compare interrupt.
  * Counter value is computed on-demand from sim_time_ns.
@@ -94,6 +94,85 @@ static void sleeptimer_compare_fire(void *user_data, arm_event_t *ev) {
     arm_nvic_set_pending(st->nvic, (st->i_map && (*st->i_map & 1u)) ? st->irq_alt : st->irq);
 }
 
+/* --- Watchdog ---
+ * It counts from 0 at 32,768 Hz once enabled, and resets the chip when it
+ * reaches the interval. It cannot be stopped, but holds its count while the
+ * chip is in power-down (PM1 to PM3). Writing 0xA and then 0x5 to CLR, not
+ * more than one period apart, sets it to 0. */
+static int64_t wdt_ticks_to_ns(uint32_t ticks) {
+    return ((int64_t)ticks * 1000000000LL + SLEEPTIMER_FREQ_HZ - 1) / SLEEPTIMER_FREQ_HZ;
+}
+
+static int64_t wdt_deadline_ns(const cc2538_sleeptimer_t *st) {
+    static const uint16_t interval[4] = { 32768, 8192, 512, 64 };
+    return st->wdt_start_ns + wdt_ticks_to_ns(interval[st->wdctl & SMWDTHROSC_WDCTL_INT]);
+}
+
+/* One event is kept in the queue. Clearing the watchdog, which firmware does
+ * in its main loop, does not move it: an event that comes too early is
+ * scheduled again. */
+static void wdt_schedule(cc2538_sleeptimer_t *st) {
+    int64_t left = wdt_deadline_ns(st) - sleeptimer_now_ns(st);
+    if (left < 0) left = 0;
+    arm_schedule_event(st->cpu, &st->wdt_event,
+                       st->cpu->cycles + cpu_ns_to_cycles_ceil(left, st->cpu->cpu_freq_hz));
+}
+
+static void wdt_fire(void *user_data, arm_event_t *ev) {
+    cc2538_sleeptimer_t *st = (cc2538_sleeptimer_t *)user_data;
+    (void)ev;
+    if (st->wdt_paused_ns >= 0) return;      /* scheduled again on wake-up */
+    if (sleeptimer_now_ns(st) < wdt_deadline_ns(st)) {
+        wdt_schedule(st);
+        return;
+    }
+    /* Always worth knowing about in a simulation. */
+    fprintf(stderr, "[cc2538] watchdog reset at %.6f s (pc 0x%08x)\n",
+            (double)sleeptimer_now_ns(st) / 1e9, st->cpu->reg[ARM_PC]);
+    st->wdt_expired = true;
+    arm_request_reset(st->cpu);
+}
+
+static void wdt_write(cc2538_sleeptimer_t *st, uint32_t value) {
+    int64_t now = sleeptimer_now_ns(st);
+    if (!(st->wdctl & SMWDTHROSC_WDCTL_EN)) {
+        st->wdctl = value & (SMWDTHROSC_WDCTL_EN | SMWDTHROSC_WDCTL_INT);
+        if (value & SMWDTHROSC_WDCTL_EN) {
+            st->wdt_start_ns = now;
+            wdt_schedule(st);
+        }
+        return;
+    }
+    /* Enabled: only CLR does anything. */
+    uint32_t clr = (value >> 4) & 0xF;
+    if (clr == 0x5 && st->wdt_clearing && now - st->wdt_clear_ns <= wdt_ticks_to_ns(1))
+        st->wdt_start_ns = now;
+    st->wdt_clearing = clr == 0xA;
+    st->wdt_clear_ns = now;
+}
+
+static void wdt_sleep(void *user_data, bool asleep) {
+    cc2538_sleeptimer_t *st = (cc2538_sleeptimer_t *)user_data;
+    if (!(st->wdctl & SMWDTHROSC_WDCTL_EN)) return;
+    if (asleep) {
+        bool power_down = (st->nvic->scr & 4u) && st->pmctl && (*st->pmctl & 3u);
+        if (power_down) st->wdt_paused_ns = sleeptimer_now_ns(st);
+    } else if (st->wdt_paused_ns >= 0) {
+        st->wdt_start_ns += sleeptimer_now_ns(st) - st->wdt_paused_ns;
+        st->wdt_paused_ns = -1;
+        wdt_schedule(st);
+    }
+}
+
+bool cc2538_watchdog_reset(cc2538_sleeptimer_t *st) {
+    bool expired = st->wdt_expired;
+    arm_cancel_event(st->cpu, &st->wdt_event);
+    st->wdctl = 0;
+    st->wdt_clearing = st->wdt_expired = false;
+    st->wdt_paused_ns = -1;
+    return expired;
+}
+
 /* IO read callback */
 static int sleeptimer_read(void *user_data, uint32_t addr) {
     cc2538_sleeptimer_t *st = (cc2538_sleeptimer_t *)user_data;
@@ -101,7 +180,7 @@ static int sleeptimer_read(void *user_data, uint32_t addr) {
 
     switch (offset) {
         case SMWDTHROSC_WDCTL:
-            return 0;  /* Watchdog stub */
+            return (int)st->wdctl;
 
         case SMWDTHROSC_ST0:
             /* Reading ST0 latches the full 32-bit counter */
@@ -141,7 +220,8 @@ static void sleeptimer_write(void *user_data, uint32_t addr, uint32_t value) {
 
     switch (offset) {
         case SMWDTHROSC_WDCTL:
-            break;  /* Watchdog stub — ignore */
+            wdt_write(st, value);
+            break;
 
         case SMWDTHROSC_ST0:
             /* Writing ST0 latches compare from all staging bytes and
@@ -184,6 +264,11 @@ void cc2538_sleeptimer_init(cc2538_sleeptimer_t *st, arm_cpu_t *cpu,
 
     st->compare_event.callback = sleeptimer_compare_fire;
     st->compare_event.user_data = st;
+    st->wdt_event.callback = wdt_fire;
+    st->wdt_event.user_data = st;
+    st->wdt_paused_ns = -1;
+    cpu->sleep_hook = wdt_sleep;
+    cpu->sleep_hook_user = st;
 
     arm_register_io(cpu, SMWDTHROSC_BASE, SMWDTHROSC_SIZE,
                     sleeptimer_read, sleeptimer_write, st);

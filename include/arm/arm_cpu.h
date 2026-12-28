@@ -167,6 +167,9 @@ typedef struct arm_cpu {
      * at the core's current cycle; mode 0 = active, 6 = asleep. */
     void    (*power_callback)(void *user, int mode);
     void     *power_user;
+    /* The same for the SoC: a peripheral that stops while the core sleeps. */
+    void    (*sleep_hook)(void *user, bool asleep);
+    void     *sleep_hook_user;
     /* Peripheral lanes (energest): an on-chip peripheral reports an honest
      * on/off change here — kind SIM_COMP_*, a per-node index, the new state
      * and a static name — at the core's current cycle.  NULL unless a mote

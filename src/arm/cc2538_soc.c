@@ -544,6 +544,7 @@ static void cc2538_soc_init(arm_platform_t *plat) {
     cc2538_sleeptimer_init(&soc->sleeptimer, &plat->cpu, &plat->nvic, 145);
     soc->sleeptimer.irq_alt = 32;                   /* SMT_ALT_IRQn */
     soc->sleeptimer.i_map = &soc->sys_ctrl.i_map;
+    soc->sleeptimer.pmctl = &soc->sys_ctrl.pmctl;
     arm_register_io(&plat->cpu, ANA_REGS_BASE, ANA_REGS_SIZE, ana_read, ana_write, plat);
     arm_register_io(&plat->cpu, SOC_ADC_BASE, SOC_ADC_SIZE, soc_adc_read, soc_adc_write, plat);
     /* SSI controllers: real peripheral with exchange callback hook used
@@ -599,6 +600,12 @@ static void cc2538_soc_reset(arm_platform_t *plat) {
     if (!soc) return;
     cc2538_uart_reset_rx(&soc->uart0);
     cc2538_uart_reset_rx(&soc->uart1);
+    /* The cause can be read afterwards: 2 for the watchdog, 3 for software,
+     * and 0 for the first boot, which nothing requested. */
+    bool watchdog = cc2538_watchdog_reset(&soc->sleeptimer);
+    soc->sys_ctrl.clock_sta &= ~SYS_CTRL_CLOCK_STA_RST;
+    if (plat->cpu.reset_pending)
+        soc->sys_ctrl.clock_sta |= (watchdog ? 2u : 3u) << 22;
 }
 
 static void cc2538_soc_destroy(arm_platform_t *plat) {

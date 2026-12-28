@@ -5184,6 +5184,164 @@ static void test_reset_while_asleep(void) {
     }
 }
 
+/* --- The CC2538's watchdog (SWRU319C chapter 14) --- */
+
+#define WDCTL      0x400D5000u
+#define CLOCK_STA  0x400D2004u
+#define PMCTL      0x400D2070u
+#define WDT_LOOP   0x1000u                 /* offsets in flash */
+#define WDT_SLEEP  0x1010u
+#define WDT_TICK(n) ((int64_t)(n) * 32000000 / 32768)       /* in cycles */
+
+static void wdt_setup(arm_platform_t *plat) {
+    arm_platform_init(plat, arm_platform_find("cc2538dk"));
+    arm_cpu_t *cpu = &plat->cpu;
+    cpu->reg[ARM_SP] = cpu->sram_base + 0x4000;
+    cpu->xpsr = 1u << 24;
+    rom_t_put16(cpu, WDT_LOOP, 0xE7FE);                     /* b .     */
+    rom_t_put16(cpu, WDT_SLEEP, 0xBF30);                    /* wfi     */
+    rom_t_put16(cpu, WDT_SLEEP + 2, 0xE7FE);                /* b .     */
+    cpu->reg[ARM_PC] = cpu->flash_base + WDT_LOOP;
+}
+static void wdt_run(arm_platform_t *plat, int64_t cycles) {
+    arm_step_until(&plat->cpu, plat->cpu.cycles + cycles);
+}
+/* The cause of the last reset, 0 = there was none. */
+static uint32_t wdt_cause(arm_platform_t *plat) {
+    return arm_read32(&plat->cpu, CLOCK_STA) >> 22 & 3;
+}
+
+static void test_cc2538_watchdog(void) {
+    if (verbose) printf("--- CC2538 watchdog ---\n");
+    arm_platform_t plat;
+    arm_cpu_t *cpu = &plat.cpu;
+
+    /* The four intervals. */
+    static const uint32_t ticks[4] = { 32768, 8192, 512, 64 };
+    for (uint32_t n = 0; n < 4; n++) {
+        wdt_setup(&plat);
+        assert_eq("wdt: WDCTL after boot", 0, arm_read32(cpu, WDCTL));
+        arm_write32(cpu, WDCTL, 0x8 | n);
+        assert_eq("wdt: WDCTL reads EN and INT", 0x8 | n, arm_read32(cpu, WDCTL));
+        wdt_run(&plat, WDT_TICK(ticks[n]) - 1000);
+        assert_eq("wdt: not yet", 0, wdt_cause(&plat));
+        wdt_run(&plat, 2000);
+        assert_eq("wdt: reset, cause 2", 2, wdt_cause(&plat));
+        assert_eq("wdt: off after the reset", 0, arm_read32(cpu, WDCTL));
+        /* The clock setup of the boot code leaves the cause alone. */
+        arm_write32(cpu, 0x400D2000, 0);
+        assert_eq("wdt: the cause stays", 2, wdt_cause(&plat));
+        /* A software reset has another one. */
+        cpu->xpsr = 1u << 24;
+        cpu->reg[ARM_PC] = cpu->flash_base + WDT_LOOP;
+        arm_write32(cpu, 0xE000ED0C, 0x05FA0004);
+        wdt_run(&plat, 100);
+        assert_eq("wdt: software reset, cause 3", 3, wdt_cause(&plat));
+        cpu->xpsr = 1u << 24;
+        cpu->reg[ARM_PC] = cpu->flash_base + WDT_LOOP;
+        wdt_run(&plat, 2 * WDT_TICK(ticks[n]));
+        assert_eq("wdt: nothing follows", 3, wdt_cause(&plat));
+        arm_write32(cpu, WDCTL, 0x8 | n);
+        wdt_run(&plat, WDT_TICK(ticks[n]) + 1000);
+        assert_eq("wdt: the watchdog again, cause 2", 2, wdt_cause(&plat));
+        arm_cpu_reset(cpu);                                 /* as at the first boot */
+        assert_eq("wdt: no request, cause 0", 0, wdt_cause(&plat));
+        arm_platform_destroy(&plat);
+    }
+
+    /* Off: nothing happens, and INT alone starts nothing. */
+    wdt_setup(&plat);
+    arm_write32(cpu, WDCTL, 3);
+    wdt_run(&plat, WDT_TICK(40000));
+    assert_eq("wdt: never enabled", 0, wdt_cause(&plat));
+    /* Once enabled it cannot be stopped, nor the interval changed. */
+    arm_write32(cpu, WDCTL, 0x8 | 2);
+    arm_write32(cpu, WDCTL, 0);
+    arm_write32(cpu, WDCTL, 0x8);
+    assert_eq("wdt: cannot be changed", 0x8 | 2, arm_read32(cpu, WDCTL));
+    wdt_run(&plat, WDT_TICK(512) + 1000);
+    assert_eq("wdt: cannot be stopped", 2, wdt_cause(&plat));
+    arm_platform_destroy(&plat);
+
+    /* The clear sequence, at 400 of 512 ticks; looked at 300 later. `gap` is
+     * in cycles, and one period is 976. */
+    static const struct { const char *name; uint32_t w[3]; int64_t gap; bool cleared; } c[] = {
+        { "wdt: clear",                   { 0xA0, 0x50, 0 },    100, true },
+        { "wdt: clear, one period apart", { 0xA0, 0x50, 0 },    940, true },
+        { "wdt: too far apart",           { 0xA0, 0x50, 0 },    2100, false },
+        { "wdt: 0x5 alone",               { 0x50, 0x50, 0 },    100, false },
+        { "wdt: 0xA alone",               { 0xA0, 0xA0, 0 },    100, false },
+        { "wdt: another value between",   { 0xA0, 0x30, 0x50 }, 100, false },
+        { "wdt: zero between",            { 0xA0, 0x00, 0x50 }, 100, false },
+        { "wdt: 0xA twice, then 0x5",     { 0xA0, 0xA0, 0x50 }, 100, true },
+    };
+    for (size_t i = 0; i < sizeof(c) / sizeof(c[0]); i++) {
+        wdt_setup(&plat);
+        arm_write32(cpu, WDCTL, 0x8 | 2);
+        wdt_run(&plat, WDT_TICK(400));
+        for (int k = 0; k < 3; k++) {
+            if (k == 2 && c[i].w[2] == 0) break;
+            arm_write32(cpu, WDCTL, c[i].w[k]);
+            wdt_run(&plat, c[i].gap);
+        }
+        wdt_run(&plat, WDT_TICK(300));
+        assert_eq(c[i].name, c[i].cleared ? 0 : 2, wdt_cause(&plat));
+        if (c[i].cleared) {
+            wdt_run(&plat, WDT_TICK(512 - 300) + 1000);
+            assert_eq("... and it counts on from 0", 2, wdt_cause(&plat));
+        }
+        arm_platform_destroy(&plat);
+    }
+    /* A 0xA from before it was enabled does not count. */
+    wdt_setup(&plat);
+    arm_write32(cpu, WDCTL, 0xA0);
+    arm_write32(cpu, WDCTL, 0x8 | 2);
+    wdt_run(&plat, 100);
+    arm_write32(cpu, WDCTL, 0x50);
+    wdt_run(&plat, WDT_TICK(512) - 50);
+    assert_eq("wdt: 0xA before EN", 2, wdt_cause(&plat));
+    arm_platform_destroy(&plat);
+
+    /* Asleep: it runs in PM0, and holds its count in power-down. */
+    static const struct { const char *name; uint32_t pm, scr; bool holds; } p[] = {
+        { "wdt: asleep in PM0",               0, 4, false },
+        { "wdt: asleep in PM1",               1, 4, true },
+        { "wdt: asleep in PM2",               2, 4, true },
+        { "wdt: PM2 selected, no SLEEPDEEP",  2, 0, false },
+    };
+    for (size_t i = 0; i < sizeof(p) / sizeof(p[0]); i++) {
+        wdt_setup(&plat);
+        cpu->primask = 1;                                   /* wake, and go on */
+        plat.nvic.iser[0] |= 1;
+        arm_write32(cpu, PMCTL, p[i].pm);
+        arm_write32(cpu, 0xE000ED10, p[i].scr);
+        arm_write32(cpu, WDCTL, 0x8 | 2);
+        wdt_run(&plat, WDT_TICK(300));
+        cpu->reg[ARM_PC] = cpu->flash_base + WDT_SLEEP;
+        wdt_run(&plat, WDT_TICK(2000));
+        assert_eq(p[i].name, p[i].holds ? 0 : 2, wdt_cause(&plat));
+        if (p[i].holds) {
+            arm_nvic_set_pending(&plat.nvic, 0);
+            wdt_run(&plat, WDT_TICK(212) - 1000);
+            assert_true("... awake", !cpu->cpu_off);
+            assert_eq("... the rest of the interval", 0, wdt_cause(&plat));
+            wdt_run(&plat, 2000);
+            assert_eq("... then the reset", 2, wdt_cause(&plat));
+        }
+        arm_platform_destroy(&plat);
+    }
+
+    /* A slower clock changes nothing: it has its own. */
+    wdt_setup(&plat);
+    arm_write32(cpu, 0x400D2000, 1);                        /* 16 MHz */
+    arm_write32(cpu, WDCTL, 0x8 | 2);
+    wdt_run(&plat, WDT_TICK(512) / 2 - 1000);
+    assert_eq("wdt: 16 MHz, not yet", 0, wdt_cause(&plat));
+    wdt_run(&plat, 2000);
+    assert_eq("wdt: 16 MHz, reset", 2, wdt_cause(&plat));
+    arm_platform_destroy(&plat);
+}
+
 /* --- ARMv8-M: the MPU of each security state, and the stack limits --- */
 
 #define V8_UF     (CODE_BASE + 0xD0)     /* the UsageFault handler */
@@ -5766,6 +5924,7 @@ int run_arm_correctness_tests(int v) {
     test_mpu_stacking();
     test_mpu_rom();
     test_reset_while_asleep();
+    test_cc2538_watchdog();
     test_mpu_v8_registers();
     test_mpu_v8_rules();
     test_mpu_v8_states();

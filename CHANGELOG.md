@@ -30,6 +30,11 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   security states. Firmware that uses the MPU or a stack limit runs in the
   interpreter; `CSIM_ARM_MPU=0` turns both off. The chip's number of regions
   is assumed to be 8.
+- CC2538: the watchdog. It resets the chip when it is not cleared in time,
+  holds its count in power-down, and reports the reset on stderr.
+  `CLOCK_STA.RST` tells a watchdog reset from a software reset. Firmware that
+  reboots through the watchdog, as Contiki-NG's `watchdog_reboot()` does,
+  hung before.
 
 ### Fixed
 - ARM: a watchdog resets a core that sleeps in `WFI` or `WFE`. It was reset

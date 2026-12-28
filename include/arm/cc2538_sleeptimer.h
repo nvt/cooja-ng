@@ -1,5 +1,5 @@
 /*
- * CC2538 Sleep Timer (part of SMWDTHROSC module at 0x400D5000)
+ * CC2538 Sleep Timer and watchdog (SMWDTHROSC module at 0x400D5000)
  *
  * 32-bit up-counter running at 32,768 Hz with compare interrupt.
  * Used by Contiki-NG as the primary clock source for the event scheduler.
@@ -24,7 +24,10 @@
 #define SMWDTHROSC_STCV2   0x64  /* Sleep Timer Capture Value 2 */
 #define SMWDTHROSC_STCV3   0x68  /* Sleep Timer Capture Value 3 */
 
-/* Sleep Timer frequency */
+#define SMWDTHROSC_WDCTL_EN   0x08
+#define SMWDTHROSC_WDCTL_INT  0x03
+
+/* Sleep Timer and watchdog frequency */
 #define SLEEPTIMER_FREQ_HZ  32768
 
 typedef struct cc2538_sleeptimer {
@@ -47,7 +50,20 @@ typedef struct cc2538_sleeptimer {
 
     /* Event for compare match */
     arm_event_t compare_event;
+
+    /* Watchdog (SWRU319C chapter 14) */
+    uint32_t    wdctl;            /* EN and INT */
+    bool        wdt_clearing;     /* 0xA was written to CLR, at wdt_clear_ns */
+    bool        wdt_expired;      /* the reset under way is the watchdog's */
+    int64_t     wdt_clear_ns;
+    int64_t     wdt_start_ns;     /* when the counter was 0 */
+    int64_t     wdt_paused_ns;    /* power-down since, or -1 */
+    const uint32_t *pmctl;        /* SYS_CTRL_PMCTL */
+    arm_event_t wdt_event;
 } cc2538_sleeptimer_t;
+
+/* System reset: the watchdog is off. Returns true if it caused the reset. */
+bool cc2538_watchdog_reset(cc2538_sleeptimer_t *st);
 
 /* Initialize Sleep Timer and register IO at 0x400D5000 */
 void cc2538_sleeptimer_init(cc2538_sleeptimer_t *st, arm_cpu_t *cpu,

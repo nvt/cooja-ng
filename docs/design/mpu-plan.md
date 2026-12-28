@@ -177,8 +177,8 @@ Each step is a change of its own, with tests, and passes the baseline check.
    **Done.** See *Results of step 4*.
 5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
    its stack, reboots, reports the fault and joins the network again; and the
-   same firmware without the overflow. The CC2538 needs its watchdog first: it
-   is only a stub today, so firmware that reboots through it hangs.
+   same firmware without the overflow. The CC2538 needed its
+   watchdog for that, which is **done**; it was only a stub before.
 
 ## Validation
 

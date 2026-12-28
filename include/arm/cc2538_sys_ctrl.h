@@ -12,6 +12,7 @@
 /* Key register offsets */
 #define SYS_CTRL_CLOCK_CTRL    0x000
 #define SYS_CTRL_CLOCK_STA     0x004
+#define SYS_CTRL_CLOCK_STA_RST (3u << 22)  /* cause of the last reset */
 #define SYS_CTRL_RCGCGPT      0x008
 #define SYS_CTRL_SCGCGPT      0x00C
 #define SYS_CTRL_DCGCGPT      0x010

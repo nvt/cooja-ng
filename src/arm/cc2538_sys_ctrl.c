@@ -102,7 +102,8 @@ static void sys_ctrl_write(void *user_data, uint32_t addr, uint32_t value) {
                  * cc2538 dropping to PM1/2 spins forever. The OSC switch is
                  * modelled as instantaneous, so SOURCE_CHANGE (bit 20) stays 0. */
                 int osc = (value >> 16) & 1;
-                sc->clock_sta = (value & 0x707) |           /* SYS_DIV, IO_DIV */
+                sc->clock_sta = (sc->clock_sta & SYS_CTRL_CLOCK_STA_RST) |
+                                (value & 0x707) |           /* SYS_DIV, IO_DIV */
                                 (osc ? ((1u << 18) | (1u << 16)) /* HSOSC_STB + OSC */
                                      : (1u << 19));              /* XOSC_STB, OSC=0 */
                 /* clock_sta recompute above cleared SYNC_32K (bit 26); restart the
