@@ -39,6 +39,9 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   nodes, `configs/test-stack-overflow-network.yaml`, and its control.
 
 ### Fixed
+- CC2538: the radio's MAC timer no longer jumps after 288 s of simulated time
+  and every 576 s after that. Firmware that measured an interval across a
+  jump, such as the age of an SFD timestamp, got a wrong value.
 - nRF52840: console input reaches firmware that restarts reception with the
   UARTE interrupts masked, as nrfx does. A line was handled only at the
   node's next console output, or not at all.

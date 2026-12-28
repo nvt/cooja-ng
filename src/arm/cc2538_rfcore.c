@@ -68,10 +68,10 @@ void cc2538_rfcore_reset_rxfifo_overflows(void) { rxfifo_overflow_count = 0; }
 /* MAC timer (T2) runs at 32 MHz system clock (not 32.768 kHz like the sleep timer).
  * The firmware uses RADIO_TO_RTIMER(delta) = delta * 32768 / 32000000
  * to convert MAC timer ticks to rtimer (sleep timer) ticks. */
-#define MT_FREQ_HZ  32000000
-/* Convert ns to MAC timer ticks */
+/* Convert ns to MAC timer ticks: 32 per 1000 ns, reduced to 4 / 125.
+ * ns * 32000000 overflows an int64_t after 288 s of simulated time. */
 static inline int64_t ns_to_mt_ticks(int64_t ns) {
-    return ns * MT_FREQ_HZ / 1000000000LL;
+    return ns * 4 / 125;
 }
 
 /* --- Interrupt helper --- */

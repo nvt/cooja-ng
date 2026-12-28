@@ -754,6 +754,46 @@ static void test_rx_sfd_at_its_end(void) {
     ASSERT(FSM1() & 0x40, "FIFOP once the frame is in");
 }
 
+/* The MAC timer as firmware reads it: MTM0 latches the overflow counter
+ * (MTCTRL.LATCH_MODE). */
+static int64_t mt_now(void) {
+    wr(SFR(RFCORE_SFR_MTMSEL), 0);
+    int64_t v = rd(SFR(RFCORE_SFR_MTM0));
+    v |= (int64_t)rd(SFR(RFCORE_SFR_MTM1)) << 8;
+    v |= (int64_t)rd(SFR(RFCORE_SFR_MTMOVF0)) << 16;
+    v |= (int64_t)rd(SFR(RFCORE_SFR_MTMOVF1)) << 24;
+    v |= (int64_t)rd(SFR(RFCORE_SFR_MTMOVF2)) << 32;
+    return v;
+}
+
+/* The MAC timer keeps counting through long runs, and its 40 bits wrap only
+ * after 2^40 ticks (34360 s).  The count jumped at 288.2 s, where ns * 32 MHz
+ * leaves 63 bits. */
+static void test_mac_timer_long_run(void) {
+    static const int at_s[] = { 1, 288, 289, 577, 3600, 34359, 34361, 100000 };
+    setup();
+    wr(SFR(RFCORE_SFR_MTCTRL), rd(SFR(RFCORE_SFR_MTCTRL)) | 0x08);
+    for (size_t i = 0; i < sizeof at_s / sizeof at_s[0]; i++) {
+        cpu->cycles = (int64_t)at_s[i] * cpu->cpu_freq_hz;
+        int64_t want = ((int64_t)at_s[i] * 32000000) & 0xFFFFFFFFFFLL;
+        ASSERT_EQ(mt_now(), want, "MAC timer count after a long run");
+        /* Without the latch, MTMOVF reads the running counter. */
+        wr(SFR(RFCORE_SFR_MTCTRL), rd(SFR(RFCORE_SFR_MTCTRL)) & ~0x08u);
+        ASSERT_EQ(rd(SFR(RFCORE_SFR_MTMOVF0)), (want >> 16) & 0xFF, "MTMOVF0 without the latch");
+        wr(SFR(RFCORE_SFR_MTCTRL), rd(SFR(RFCORE_SFR_MTCTRL)) | 0x08);
+    }
+
+    /* The capture of a sent frame's SFD, past the old limit. */
+    setup();
+    cpu->cycles = (int64_t)300 * cpu->cpu_freq_hz;
+    load_tx();
+    int64_t c0 = cpu->cycles;
+    strobe(CSP_ISTXON);
+    run_to_ns(300000000000LL + 353000);
+    ASSERT_EQ(sfd_capture(), mt_at_cycle(c0 + cpu_ns_to_cycles(352000, cpu->cpu_freq_hz)),
+              "MAC timer captures the SFD's end after 300 s");
+}
+
 /* SFLUSHRX in an RX state forces an RX calibration (Figure 23-18). */
 static void test_flushrx_calibrates(void) {
     setup();
@@ -902,6 +942,7 @@ int run_cc2538_rfcore_tests(int verbose) {
     test_tx_from_idle();
     test_rx_calibration();
     test_rx_sfd_at_its_end();
+    test_mac_timer_long_run();
     test_flushrx_calibrates();
     test_strobe_ends_batch();
     test_off_until_rxon();
