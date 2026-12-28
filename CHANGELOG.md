@@ -32,6 +32,8 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   is assumed to be 8.
 
 ### Fixed
+- ARM: a watchdog resets a core that sleeps in `WFI` or `WFE`. It was reset
+  only once something else woke it (nRF54L15, CC13x2).
 - ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An
   exception return now clears FAULTMASK, except from NMI.
 - ARM: an interrupt that an instruction raises itself, such as a store to

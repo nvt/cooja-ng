@@ -5155,6 +5155,35 @@ static void test_mpu_rom(void) {
     }
 }
 
+/* A reset requested by an event, as a watchdog does, while the core sleeps. */
+static void request_reset_cb(void *user, arm_event_t *ev) {
+    (void)ev;
+    arm_request_reset((arm_cpu_t *)user);
+}
+static void test_reset_while_asleep(void) {
+    if (verbose) printf("--- Reset while asleep ---\n");
+    static const struct { const char *name; uint16_t insn; } t[] = {
+        { "running", 0xE7FE }, { "in WFI", 0xBF30 }, { "in WFE", 0xBF20 } };
+    for (size_t i = 0; i < 3; i++) {
+        arm_cpu_t cpu;
+        arm_nvic_t nvic;
+        priv_setup(&cpu, &nvic);
+        write_thumb16(&cpu, CODE_BASE, t[i].insn);
+        write_thumb16(&cpu, CODE_BASE + 2, 0xE7FD);          /* B to it */
+        write_flash32(&cpu, ARM_FLASH_BASE, PRIV_SP);
+        write_flash32(&cpu, ARM_FLASH_BASE + 4, (CODE_BASE + 0x20) | 1);
+        write_thumb16(&cpu, CODE_BASE + 0x20, 0xE7FE);
+        arm_event_t ev = { .callback = request_reset_cb, .user_data = &cpu };
+        arm_schedule_event(&cpu, &ev, cpu.cycles + 1000);
+        arm_step_until(&cpu, cpu.cycles + 900);
+        assert_true("not reset yet", cpu.reg[ARM_PC] != CODE_BASE + 0x20);
+        arm_step_until(&cpu, cpu.cycles + 1000);
+        assert_eq(t[i].name, CODE_BASE + 0x20, cpu.reg[ARM_PC]);
+        assert_true("... awake", !cpu.cpu_off && !cpu.reset_pending);
+        arm_cpu_destroy(&cpu);
+    }
+}
+
 /* --- ARMv8-M: the MPU of each security state, and the stack limits --- */
 
 #define V8_UF     (CODE_BASE + 0xD0)     /* the UsageFault handler */
@@ -5736,6 +5765,7 @@ int run_arm_correctness_tests(int v) {
     test_mpu_fetch();
     test_mpu_stacking();
     test_mpu_rom();
+    test_reset_while_asleep();
     test_mpu_v8_registers();
     test_mpu_v8_rules();
     test_mpu_v8_states();

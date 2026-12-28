@@ -2604,6 +2604,11 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                 arm_idle_dry_fail(cpu, ARM_IDLE_WHY_WFI);
                 break;
             }
+            /* A watchdog that ran out: no instruction ends here to take it. */
+            if (cpu->reset_pending) {
+                arm_cpu_reset(cpu);
+                break;
+            }
             extern uint64_t arm_wfi_total, arm_wfi_pending, arm_wfi_skipped, arm_wfi_blocked, arm_wfi_noirq;
             if (cpu->nvic) {
                 arm_nvic_t *nvic = (arm_nvic_t *)cpu->nvic;
