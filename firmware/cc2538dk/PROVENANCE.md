@@ -125,3 +125,16 @@ by `sizeof(ot::Instance)`, which the image's `ot::gInstanceRaw` matches.
 - **Build command**: the two lines at the top of each `.s`, run in its directory (the object's name is part of the image).
 - **sha256**: rx `a6ef1c49…8928`, tx `49d469cd…9d69`
 - **Why**: idle-skip regression `configs/test-idle-cca-busy-cc2538dk.yaml`: node 1 polls FSMSTAT1.CCA while node 2 sends, so CCA turns busy and clear with the channel's energy; run with skipping off and on by `tools/check-idle-skip.sh`.
+
+## fault-node.cc2538dk
+
+- **Source**: contiki-ng commit `52ff6722b` on the branch `nvt/mpu-protection` (`v5.2-267-g52ff6722b`), which is
+  not in `develop` yet: it adds the fault reports, the stack guard and the non-executable RAM.
+- **Source path**: `firmware/src/rpl-udp-fault` in this repository
+- **TARGET**: `cc2538dk`
+- **Toolchain**: host `arm-none-eabi-gcc 9.2.1` (GNU Tools for Arm Embedded Processors 9-2019-q4-major)
+- **Built**: 2026-12-28 by Nicolas Tsiftes; two builds byte-identical
+- **Build command**: `cd firmware/src/rpl-udp-fault && make TARGET=cc2538dk CONTIKI=... fault-node` (image: `build/cc2538dk/fault-node.cc2538dk`)
+- **sha256**: `e31c4900…d952`
+- **Why**: a node that overflows its stack in a network, `configs/test-stack-overflow-network.yaml`, and its control,
+  `configs/test-stack-overflow-control.yaml`.

@@ -1,6 +1,6 @@
 # An MPU for the Cortex-M cores
 
-**Status: steps 1 to 4 are done, 2026-12-28: the CC2538, nRF52840, CC13x2 and nRF54L15 have an MPU, and the nRF54L15 its stack limits. Step 5, the network test, is left.**
+**Status: all five steps are done, 2026-12-28. The CC2538, nRF52840, CC13x2 and nRF54L15 have an MPU, and the nRF54L15 its stack limits. Nothing has been compared with a real board yet.**
 
 **Goal:** firmware that uses the memory protection unit (MPU) should fault in
 Cooja-NG where it would fault on the chip. Today the MPU registers read as
@@ -175,10 +175,16 @@ Each step is a change of its own, with tests, and passes the baseline check.
 3. **Faults while stacking.** **Done.** See *Results of step 3*.
 4. **ARMv8-M.** Its region rules, the two MPUs, and the stack limits.
    **Done.** See *Results of step 4*.
-5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
-   its stack, reboots, reports the fault and joins the network again; and the
-   same firmware without the overflow. The CC2538 needed its
-   watchdog for that, which is **done**; it was only a stub before.
+5. **Contiki-NG firmware as a test. Done.** Three RPL networks, on a CC2538,
+   an nRF52840 and an nRF54L15. The relay of each overflows its stack, reboots,
+   reports the fault to the root and joins the network again
+   (`configs/test-stack-overflow-network.yaml`); and the same images without an
+   overflow (`configs/test-stack-overflow-control.yaml`). The CC2538 needed
+   its watchdog for that, and the nRF52840 a fix for console input. The boards
+   are not mixed: Contiki-NG's `nrf` platform acknowledges about 80 us after a
+   frame on the nRF52840, before a CC2538 listens again, and the
+   acknowledgements of the nRF54L15 model come after 230 us, too late for the
+   nRF52840.
 
 ## Validation
 

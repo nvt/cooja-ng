@@ -1,0 +1,45 @@
+# The control of test-stack-overflow-network.yaml: the same networks and images,
+# with the protections on, but no overflow. Nothing may fault.
+
+version: 2
+title: "RPL networks with stack and RAM protection, no fault"
+timeout_ms: 180000
+seed: 42
+startup_delay_ms: 1000
+medium: { type: udgm, tx_range: 45, interference_range: 60 }
+
+mote_types:
+  - { name: cc2538,   firmware: firmware/cc2538dk/fault-node.cc2538dk }
+  - { name: nrf52840, firmware: firmware/nrf52840-dk/fault-node.nrf52840-dk }
+  - { name: nrf54l15, firmware: firmware/nrf54l15-dk/fault-node.nrf54l15-dk }
+
+# Three networks out of each other's reach, one for each board: a root, a
+# relay, and a node that reaches the root only through the relay. The boards
+# are not mixed, so that the result does not depend on how well their
+# acknowledgement timing fits together.
+nodes:
+  - { type: cc2538,   id: 1, x: 0, y: 0 }
+  - { type: cc2538,   id: 2, x: 40, y: 0 }
+  - { type: cc2538,   id: 3, x: 80, y: 0 }
+  - { type: nrf52840, id: 11, x: 0, y: 200 }
+  - { type: nrf52840, id: 12, x: 40, y: 200 }
+  - { type: nrf52840, id: 13, x: 80, y: 200 }
+  - { type: nrf54l15, id: 21, x: 0, y: 400 }
+  - { type: nrf54l15, id: 22, x: 40, y: 400 }
+  - { type: nrf54l15, id: 23, x: 80, y: 400 }
+
+test:
+  description: >
+    Passes when no node faults or reboots, and the messages of the relays and
+    of the nodes behind them reach the roots.
+  timeout_is_success: true
+  fail_on:
+    - "Rebooted after a fault"
+    - "fault report"
+  validators:
+    - { pattern: "from node 2", node: 1, min_count: 20 }
+    - { pattern: "from node 3", node: 1, min_count: 20 }
+    - { pattern: "from node 12", node: 11, min_count: 20 }
+    - { pattern: "from node 13", node: 11, min_count: 20 }
+    - { pattern: "from node 22", node: 21, min_count: 20 }
+    - { pattern: "from node 23", node: 21, min_count: 20 }

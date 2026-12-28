@@ -105,3 +105,15 @@
   ```
 - **Test**: `configs/test-enc28j60-nrf54l15-dk.json`
 
+## fault-node.nrf54l15-dk
+
+- **Source**: contiki-ng commit `52ff6722b` on the branch `nvt/mpu-protection` (`v5.2-267-g52ff6722b`), which is
+  not in `develop` yet: it adds the fault reports, the stack guard and the non-executable RAM.
+- **Source path**: `firmware/src/rpl-udp-fault` in this repository
+- **TARGET**: `nrf`, **BOARD**: `nrf54l15/dk`
+- **Toolchain**: host `arm-none-eabi-gcc 9.2.1` (GNU Tools for Arm Embedded Processors 9-2019-q4-major)
+- **Built**: 2026-12-28 by Nicolas Tsiftes; two builds byte-identical
+- **Build command**: `cd firmware/src/rpl-udp-fault && make TARGET=nrf BOARD=nrf54l15/dk CONTIKI=... fault-node` (image: `build/nrf/nrf54l15/dk/fault-node.nrf`)
+- **sha256**: `00262fac…aa77`
+- **Why**: a node that overflows its stack in a network, `configs/test-stack-overflow-network.yaml`, and its control,
+  `configs/test-stack-overflow-control.yaml`.

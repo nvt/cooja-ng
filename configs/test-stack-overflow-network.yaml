@@ -1,0 +1,67 @@
+# A stack overflow in a network, on a CC2538, an nRF52840 and an nRF54L15. The
+# relay of each network is told to overflow its stack. The MPU or the stack
+# limit turns that into a fault; the relay saves a report, reboots, joins the
+# network again and sends the report to the root, and the node behind it gets
+# its messages through again. The same images without an overflow:
+# test-stack-overflow-control.yaml. Firmware: firmware/src/rpl-udp-fault.
+#
+# A relay that hears no DIO asks for the network 15-45 s after it starts (the
+# DIS interval of RPL Lite), and then probes its neighbours before it registers
+# with the root, so joining again can take more than a minute.
+
+version: 2
+title: "Stack overflow in RPL networks"
+timeout_ms: 420000
+seed: 42
+startup_delay_ms: 1000
+medium: { type: udgm, tx_range: 45, interference_range: 60 }
+
+mote_types:
+  - { name: cc2538,   firmware: firmware/cc2538dk/fault-node.cc2538dk }
+  - { name: nrf52840, firmware: firmware/nrf52840-dk/fault-node.nrf52840-dk }
+  - { name: nrf54l15, firmware: firmware/nrf54l15-dk/fault-node.nrf54l15-dk }
+
+# Three networks out of each other's reach, one for each board: a root, a
+# relay, and a node that reaches the root only through the relay. The boards
+# are not mixed, so that the result does not depend on how well their
+# acknowledgement timing fits together.
+nodes:
+  - { type: cc2538,   id: 1, x: 0, y: 0 }
+  - { type: cc2538,   id: 2, x: 40, y: 0 }
+  - { type: cc2538,   id: 3, x: 80, y: 0 }
+  - { type: nrf52840, id: 11, x: 0, y: 200 }
+  - { type: nrf52840, id: 12, x: 40, y: 200 }
+  - { type: nrf52840, id: 13, x: 80, y: 200 }
+  - { type: nrf54l15, id: 21, x: 0, y: 400 }
+  - { type: nrf54l15, id: 22, x: 40, y: 400 }
+  - { type: nrf54l15, id: 23, x: 80, y: 400 }
+
+test:
+  description: >
+    Passes when each overflow is caught at once, the relay logs it after the
+    reboot, the root receives the relay's report, and then messages from the
+    relay and from the node behind it.
+  actions:
+    - { at_ms: 60000, type: send, node: 2, data: "overflow\n" }
+    - { at_ms: 180000, type: send, node: 12, data: "overflow\n" }
+    - { at_ms: 300000, type: send, node: 22, data: "overflow\n" }
+  steps:
+    - { wait: "from node 3", node: 1, timeout_ms: 58000 }
+    - { wait: "Filling the stack", node: 2 }
+    - { wait: "Rebooted after a fault: stack overflow", node: 2, timeout_ms: 5000 }
+    - { wait: "fault report from node 2", node: 1, timeout_ms: 90000 }
+    - { wait: "message 1 from node 2", node: 1, timeout_ms: 10000 }
+    - { wait: "from node 3", node: 1, timeout_ms: 20000 }
+    - { wait: "Filling the stack", node: 12 }
+    - { wait: "Rebooted after a fault: stack overflow", node: 12, timeout_ms: 5000 }
+    - { wait: "fault report from node 12", node: 11, timeout_ms: 90000 }
+    - { wait: "message 1 from node 12", node: 11, timeout_ms: 10000 }
+    - { wait: "from node 13", node: 11, timeout_ms: 20000 }
+    - { wait: "Filling the stack", node: 22 }
+    - { wait: "Rebooted after a fault: stack overflow", node: 22, timeout_ms: 5000 }
+    - { wait: "fault report from node 22", node: 21, timeout_ms: 90000 }
+    - { wait: "message 1 from node 22", node: 21, timeout_ms: 10000 }
+    - { wait: "from node 23", node: 21, timeout_ms: 20000 }
+  fail_on:
+    - "Survived"
+    - "2 in a row"

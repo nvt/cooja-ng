@@ -351,6 +351,10 @@ tools/cc13x2-hwcheck/flash.py --x7 --serial <SN> ELF 10   # an x7 part (LP-CC131
 # image but not a Secure one are two mote types), and the YAML writer emits it,
 # so these configs round-trip through config-roundtrip like every other.
 ./build/test_runner test configs/test-tz-boot-nrf54l15-xiao.yaml      # ~20s sim
+# (The MPU without TrustZone: a relay in each of three RPL networks overflows
+# its stack, reboots, joins again and reports to the root; and a control.)
+./build/test_runner test configs/test-stack-overflow-network.yaml     # ~360s sim
+./build/test_runner test configs/test-stack-overflow-control.yaml     # 180s sim
 # Watchdog: the Secure world owns WDT30 and the Normal world feeds it through
 # an SG veneer. This normal world stops feeding after its second iteration;
 # the watchdog resets the SoC 2 s later and the Secure world's next boot

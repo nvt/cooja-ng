@@ -35,6 +35,8 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   `CLOCK_STA.RST` tells a watchdog reset from a software reset. Firmware that
   reboots through the watchdog, as Contiki-NG's `watchdog_reboot()` does,
   hung before.
+- Test: a stack overflow in RPL networks of CC2538, nRF52840 and nRF54L15
+  nodes, `configs/test-stack-overflow-network.yaml`, and its control.
 
 ### Fixed
 - nRF52840: console input reaches firmware that restarts reception with the

@@ -185,3 +185,16 @@ by `sizeof(ot::Instance)`, which the image's `ot::gInstanceRaw` matches.
 - **Built**: 2026-11-07 and 2026-11-08 by Joakim Eriksson; rebuilt byte-identical on 2026-11-09.
 - **Build command**: the two lines at the top of each `main.s`, run in its directory (the object's name is part of the image: its symbol table names it).
 - **Why**: idle-skip regressions (docs/idle-skip.md), run with skipping off and on by `tools/check-idle-skip.sh`: `configs/test-idle-rtc-ovrflw-nrf52840.yaml` (an RTC overflow interrupt unmasked part of each pass) and `configs/test-idle-blx-wild-nrf52840.yaml` (a branch to 0xFFFFFFFF after a poll loop; with `test/scripts/idle-skip-shell-writes.cnsh`, shell writes the loop reads).
+
+## fault-node.nrf52840-dk
+
+- **Source**: contiki-ng commit `52ff6722b` on the branch `nvt/mpu-protection` (`v5.2-267-g52ff6722b`), which is
+  not in `develop` yet: it adds the fault reports, the stack guard and the non-executable RAM.
+- **Source path**: `firmware/src/rpl-udp-fault` in this repository
+- **TARGET**: `nrf`, **BOARD**: `nrf52840/dk`
+- **Toolchain**: host `arm-none-eabi-gcc 9.2.1` (GNU Tools for Arm Embedded Processors 9-2019-q4-major)
+- **Built**: 2026-12-28 by Nicolas Tsiftes; two builds byte-identical
+- **Build command**: `cd firmware/src/rpl-udp-fault && make TARGET=nrf BOARD=nrf52840/dk CONTIKI=... fault-node` (image: `build/nrf/nrf52840/dk/fault-node.nrf`)
+- **sha256**: `ca3b779a…da57`
+- **Why**: a node that overflows its stack in a network, `configs/test-stack-overflow-network.yaml`, and its control,
+  `configs/test-stack-overflow-control.yaml`.

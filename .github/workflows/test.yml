@@ -698,6 +698,14 @@ jobs:
           # a millisecond of it, not at the next tick after it (2007 ms).
           grep -aqE "^ +2\.00[01] \[Node 1/ARM\] Available commands" shell54.txt
 
+      - name: Stack overflow in RPL networks (CC2538, nRF52840, nRF54L15)
+        # The MPU or the stack limit stops the overflow; the node reboots,
+        # joins again and reports to the root. The control has the same images
+        # and no overflow, and nothing may fault.
+        run: |
+          ./build/test_runner test configs/test-stack-overflow-network.yaml -q
+          ./build/test_runner test configs/test-stack-overflow-control.yaml -q
+
       - name: TrustZone-M split-image boot (nRF54L15 XIAO)
         run: |
           ./build/test_runner test configs/test-tz-boot-nrf54l15-xiao.yaml > tz.txt 2>&1
