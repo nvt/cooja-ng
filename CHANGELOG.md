@@ -37,6 +37,9 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   hung before.
 
 ### Fixed
+- nRF52840: console input reaches firmware that restarts reception with the
+  UARTE interrupts masked, as nrfx does. A line was handled only at the
+  node's next console output, or not at all.
 - ARM: a watchdog resets a core that sleeps in `WFI` or `WFE`. It was reset
   only once something else woke it (nRF54L15, CC13x2).
 - ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An

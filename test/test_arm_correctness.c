@@ -3787,6 +3787,33 @@ static void test_nrf52840_rssi(void) {
     arm_platform_destroy(&plat);
 }
 
+/* nRF52840 UARTE: a byte that arrives while the ENDRX interrupt is masked
+ * raises it when INTENSET unmasks it, as nrfx's receive restart does. */
+static void test_nrf52840_uarte_unmask(void) {
+    printf("  Testing nRF52840 UARTE ENDRX unmasked...\n");
+    arm_platform_t plat;
+    arm_platform_init(&plat, arm_platform_find("nrf52840-dk"));
+    arm_cpu_t *cpu = &plat.cpu;
+    nrf52840_soc_t *soc = arm_platform_nrf52840(&plat);
+    const uint32_t uarte = 0x40002000u, buf = 0x20001000u, ispr0 = 0xE000E200u;
+
+    arm_write32(cpu, uarte + 0x534, buf);       /* RXD.PTR */
+    arm_write32(cpu, uarte + 0x538, 1);         /* RXD.MAXCNT */
+    arm_write32(cpu, uarte + 0x000, 1);         /* TASKS_STARTRX */
+    arm_write32(cpu, uarte + 0x304, 1u << 4);   /* INTENSET.ENDRX, no event */
+    assert_eq("nrf52840 uarte: no event, no interrupt", 0u, arm_read32(cpu, ispr0) & 4u);
+    arm_write32(cpu, uarte + 0x308, 1u << 4);   /* INTENCLR */
+    nrf_uart_feed_rx(&soc->uart0, (const uint8_t *)"x", 1);
+    assert_eq("nrf52840 uarte: the byte is in RAM", 'x', arm_read8(cpu, buf));
+    assert_eq("nrf52840 uarte: ENDRX", 1u, arm_read32(cpu, uarte + 0x110));
+    assert_eq("nrf52840 uarte: masked", 0u, arm_read32(cpu, ispr0) & 4u);
+    arm_write32(cpu, uarte + 0x304, 1u << 2);   /* another interrupt */
+    assert_eq("nrf52840 uarte: still masked", 0u, arm_read32(cpu, ispr0) & 4u);
+    arm_write32(cpu, uarte + 0x304, 1u << 4);
+    assert_eq("nrf52840 uarte: pending when unmasked", 4u, arm_read32(cpu, ispr0) & 4u);
+    arm_platform_destroy(&plat);
+}
+
 /* nRF52840 RADIO power cycle (nrf52840_soc.c, radio_power_off): POWER 0
  * resets the peripheral and its registers (nRF52840 PS v1.7 §6.20.15,
  * POWER).  A frame whose FCS fails latches EVENTS_CRCERROR; Contiki-NG's
@@ -5959,6 +5986,7 @@ int run_arm_correctness_tests(int v) {
     test_console_clock();
     test_cc2538_rom();
     test_nrf52840_rssi();
+    test_nrf52840_uarte_unmask();
     test_nrf52840_power_reset();
     test_nrf52840_radio_timing();
 

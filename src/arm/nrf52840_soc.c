@@ -397,6 +397,14 @@ static void nrf_uart_write(void *user_data, uint32_t addr, uint32_t value) {
                     uarte_deliver_rx(uart);
                 }
             }
+            /* The same for a byte in the DMA buffer: nrfx restarts reception
+             * with its interrupts masked, and the next byte can come before
+             * it enables them again. */
+            if ((value & NRF_UARTE_INT_ENDRX) && uart->endrx &&
+                ((nrf52840_soc_t *)uart->soc)->plat->cpu.nvic)
+                arm_nvic_set_pending(
+                    (arm_nvic_t *)((nrf52840_soc_t *)uart->soc)->plat->cpu.nvic,
+                    uart->irq_num);
             /* int-driven TX bootstrap: enabling TXSTOPPED while the event is
              * already latched fires the IRQ now, kicking the first TX. */
             if ((value & NRF_UARTE_INT_TXSTOPPED) && uart->txstopped &&
