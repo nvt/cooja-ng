@@ -72,6 +72,9 @@ const arm_config_t nrf54l15_config = {
     .default_cpu_freq = 128000000,    /* 128 MHz */
     .num_irqs         = 64,           /* upper bound; tighten once PS is in hand */
     .vtor_default     = 0,            /* vector table at flash base */
+    /* Not in the datasheet: to be read from MPU_TYPE on a board. */
+    .mpu_regions      = 8,
+    .mpu_v8           = true,
     .has_trustzone    = true,         /* ARMv8-M security extension (M33 + SPU) */
     .periph_ns_alias  = true,         /* 0x4xxx_xxxx = Non-secure alias of 0x5xxx_xxxx */
     .cpuid            = 0x410FD214,   /* Cortex-M33 r0p4 */

@@ -128,11 +128,13 @@ typedef struct arm_cpu {
 
     /* Can this core's own data accesses be refused because of the state it
      * is in: Non-secure (the attribution unit), unprivileged (the system
-     * registers), or with the MPU on? One flag for all of them, so that the mem_* helpers test
+     * registers), with the MPU on or a stack limit set? One flag for all of them, so that the mem_* helpers test
      * one field. Derived: arm_update_access_checks() sets it wherever the
      * state changes. While it is set no compiled block runs, since the
      * JIT's inline SRAM path has no check. */
     bool      access_checked;
+    bool      sp_limited;         /* a stack limit is set for the current state */
+    bool      no_sp_limits;       /* CSIM_ARM_MPU=0: limits are only stored */
     bool      in_access;          /* inside a peripheral access of an instruction */
     bool      it_restored;        /* a conditional exception return set it_state */
     bool      mpu_on;             /* the MPU applies now (arm_mpu_applies) */
@@ -297,8 +299,12 @@ typedef struct arm_cpu {
      * arm_drop_access_windows() empties them when a register changes. */
 #define ARM_MPU_MAX_REGIONS 16
     uint8_t   mpu_regions;           /* 0 = no MPU */
-    uint32_t  mpu_ctrl, mpu_rnr;
-    uint32_t  mpu_rbar[ARM_MPU_MAX_REGIONS], mpu_rasr[ARM_MPU_MAX_REGIONS];
+    bool      mpu_v8;                /* ARMv8-M: RLAR in place of RASR */
+    /* Banked: the first index is `secure`, always 0 without the extension. */
+    uint32_t  mpu_ctrl[2], mpu_rnr[2];
+    uint32_t  mpu_rbar[2][ARM_MPU_MAX_REGIONS];
+    uint32_t  mpu_rasr[2][ARM_MPU_MAX_REGIONS];
+    uint32_t  mpu_mair[2][2];        /* stored only */
     struct { uint32_t base, len; } mpu_window[2][2];
     /* BusFault state (SCB CFSR/HFSR/BFAR). Raised when the bus-side
      * permission check refuses a transaction: on the nRF54L15 a Non-secure
@@ -317,6 +323,7 @@ typedef struct arm_cpu {
      * event callback) still latches the SoC's own error events but is not
      * the core's BusFault. */
     uint32_t  cfsr;
+    uint32_t  cfsr_ns;               /* Non-secure bank: MMFSR and UFSR only */
     uint32_t  hfsr;
     uint32_t  bfar;
     uint32_t  mmfar_ns;              /* MMFAR is banked; the Secure bank is bfar */

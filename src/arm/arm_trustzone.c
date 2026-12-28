@@ -12,6 +12,7 @@
  * lets it be unit-tested directly with no way yet to enter Secure state.
  */
 #include "arm_trustzone.h"
+#include "arm_mpu.h"
 #include "arm_cpu.h"
 
 /*
@@ -179,6 +180,7 @@ int arm_sau_region(const arm_cpu_t *cpu, uint32_t addr)
 
 /* TT response bit positions (ARMv8-M). */
 #define ARM_TT_SREGION_SHIFT 8
+#define ARM_TT_MRVALID  (1u << 16)
 #define ARM_TT_SRVALID  (1u << 17)
 #define ARM_TT_R        (1u << 18)
 #define ARM_TT_RW       (1u << 19)
@@ -186,9 +188,14 @@ int arm_sau_region(const arm_cpu_t *cpu, uint32_t addr)
 #define ARM_TT_NSRW     (1u << 21)
 #define ARM_TT_S        (1u << 22)
 
-uint32_t arm_tt_response(const arm_cpu_t *cpu, uint32_t addr, bool alt)
+uint32_t arm_tt_response(const arm_cpu_t *cpu, uint32_t addr, bool alt,
+                         bool unprivileged)
 {
-    (void)alt;  /* alternate-domain (TTA/TTAT) refinement deferred */
+    /* The access asked about: by which state, and privileged or not. */
+    bool secure = alt ? !cpu->secure : cpu->secure;
+    bool privileged = !unprivileged &&
+        (secure == cpu->secure ? arm_cpu_is_privileged(cpu)
+                               : (cpu->xpsr & 0x1FFu) != 0 || !(cpu->control_ns & 1u));
     uint32_t resp = 0;
 
     arm_sec_attr_t attr = arm_security_attr(cpu, addr);
@@ -205,13 +212,20 @@ uint32_t arm_tt_response(const arm_cpu_t *cpu, uint32_t addr, bool alt)
         }
     }
 
-    /* Without an MPU model, memory is treated as read/write accessible. */
-    resp |= ARM_TT_R | ARM_TT_RW;
+    /* Unprivileged code learns nothing about the MPU of its own state. */
+    if (!alt && !arm_cpu_is_privileged(cpu)) return resp;
+
+    bool r, rw;
+    int region;
+    arm_mpu_test(cpu, secure, addr, privileged, &r, &rw, &region);
+    if (region >= 0) resp |= (uint32_t)region | ARM_TT_MRVALID;
+    if (r)  resp |= ARM_TT_R;
+    if (rw) resp |= ARM_TT_RW;
     /* NSR/NSRW: whether the Non-secure state could read / read-write this
      * address. Only meaningful when executing Secure — which is the only
      * state that can run TTA/TTAT, and the state cmse_check_address_range()
      * builds its answer from. */
     if (cpu->secure && attr == ARM_SEC_NONSECURE)
-        resp |= ARM_TT_NSR | ARM_TT_NSRW;
+        resp |= (r ? ARM_TT_NSR : 0) | (rw ? ARM_TT_NSRW : 0);
     return resp;
 }

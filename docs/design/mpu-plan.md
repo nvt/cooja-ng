@@ -1,6 +1,6 @@
 # An MPU for the Cortex-M cores
 
-**Status: steps 1 to 3 are done, 2026-12-28: the MPU of the CC2538, nRF52840 and CC13x2 is complete. The nRF54L15 has none yet.**
+**Status: steps 1 to 4 are done, 2026-12-28: the CC2538, nRF52840, CC13x2 and nRF54L15 have an MPU, and the nRF54L15 its stack limits. Step 5, the network test, is left.**
 
 **Goal:** firmware that uses the memory protection unit (MPU) should fault in
 Cooja-NG where it would fault on the chip. Today the MPU registers read as
@@ -47,7 +47,7 @@ in the region check itself.
 `!tz_enabled || secure`. Replace that condition with one field:
 
 ```c
-access_checked = (tz_enabled && !secure) || unprivileged || mpu_on;
+access_checked = (tz_enabled && !secure) || unprivileged || mpu_on || sp_limited;
 ```
 
 This is `arm_access_blocks()` and `arm_update_access_checks()`.
@@ -154,7 +154,10 @@ compiled access, so it is left out until a real workload needs it.
   Wrong ones can break firmware on the chip and will not here.
 - `LDRT` and `STRT` as unprivileged accesses from privileged code.
 - UsageFaults other than `STKOF`, such as undefined instructions.
-- The MPU part of the `TT` instruction's answer.
+- `MSR SP_NS` with a value below the Non-secure limit, which faults on the
+  chip.
+- Priorities of MemManage and UsageFault for each security state: `SHPR` is
+  one copy, as before.
 - The cost in cycles of a fault, beyond a normal exception entry.
 - The reads of the CC2538's `Crc32` and `ProgramFlash` ROM routines, which run
   natively. `memcpy`, `memset`, `memmove` and `memcmp` in ROM are checked.
@@ -171,6 +174,7 @@ Each step is a change of its own, with tests, and passes the baseline check.
    **Done.** See *Results of step 2*.
 3. **Faults while stacking.** **Done.** See *Results of step 3*.
 4. **ARMv8-M.** Its region rules, the two MPUs, and the stack limits.
+   **Done.** See *Results of step 4*.
 5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
    its stack, reboots, reports the fault and joins the network again; and the
    same firmware without the overflow. The CC2538 needs its watchdog first: it
@@ -264,6 +268,30 @@ Each step is a change of its own, with tests, and passes the baseline check.
   to +3 %, so that difference depends on code placement.
 - Not modelled: what a chip does to the part of the frame that is permitted
   (it is written here), and `ICSR.VECTPENDING` for external interrupts.
+
+## Results of step 4
+
+- `tools/check-mpu-qemu.sh` runs its program on the Cortex-M33 too, in Secure
+  state: 20,000 random cases give the same result here (nRF54L15) and in
+  QEMU's `mps2-an505`. They include regions that overlap, and twelve
+  instructions that move the stack pointer, with a limit close to it. A
+  quarter of the cases meet a stack limit fault.
+- QEMU's program does not enter Non-secure state. The two MPUs, their fault
+  registers, `TT` and the gateway instruction are checked by `arm-correctness`
+  only, against the architecture as we read it.
+- Contiki-NG firmware for the nRF54L15 with the protections on reports a stack
+  overflow by recursion, a stack too full for an interrupt, and a call to code
+  in RAM, and reboots after each. With `CSIM_ARM_MPU=0` none of them is found.
+- `check-baseline.sh` is identical to main, and so are the four TrustZone
+  images, the shell and an RPL-UDP network with the protections on and off.
+- `arm-bench` against main, best of six: -5 % to +1 % with clang for code that
+  uses neither, 0 % to +8 % with gcc 16 (`fw-cc2538-udp`: -2 % and +4 %).
+  `fw-zephyr-sync`, which turns the MPU on, is 5.5 and 6 times slower.
+- `CCR.STKOFHFNMIGN` is followed, so HardFault can run below the limit.
+- Not checked on a board: the number of regions, and what the chip does where
+  the architecture leaves a choice. An instruction that raises the stack
+  pointer from below the limit to above it faults here, as in QEMU, if it
+  loads or stores; `ADD` does not.
 
 ## Decisions
 

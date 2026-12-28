@@ -41,9 +41,9 @@ compare() {
     "$QEMU" -M "$machine" -display none -monitor none -serial stdio -semihosting \
         -kernel "$TMP/$name-qemu.elf" >"$TMP/$name-qemu.txt" 2>"$TMP/$name-qemu.err" &
     local qemu=$! waited=0
-    "$CNGSIM" run "$TMP/$name-csim.elf" --board "$board" -t 600s --wall-timeout 60s 2>&1 |
+    "$CNGSIM" run "$TMP/$name-csim.elf" --board "$board" -t 600s --wall-timeout 20s 2>&1 |
         sed -n "s/.*$board[^]]*\] //p" | tr -d '\r' >"$TMP/$name-csim.txt"
-    while kill -0 $qemu 2>/dev/null && [ $waited -lt 60 ]; do sleep 1; waited=$((waited + 1)); done
+    while kill -0 $qemu 2>/dev/null && [ $waited -lt 20 ]; do sleep 1; waited=$((waited + 1)); done
     kill $qemu 2>/dev/null && echo "$name: QEMU did not finish"
     wait $qemu 2>/dev/null
     tr -d '\r' <"$TMP/$name-qemu.txt" >"$TMP/$name-qemu.out"
@@ -63,7 +63,13 @@ compare() {
 V7="-mcpu=cortex-m3 -T tools/mpu-qemu/frames.ld"
 build "$TMP/armv7m-qemu.elf" $V7
 build "$TMP/armv7m-csim.elf" $V7 -DBOARD_NRF52840=1
+# Cortex-M33, in Secure state. QEMU's machine has its memory elsewhere.
+V8="-mcpu=cortex-m33+nodsp -mfloat-abi=soft -T tools/mpu-qemu/frames.ld"
+build "$TMP/armv8m-qemu.elf" $V8 -DFLASH_BASE=0x10000000u -DRAM_BASE=0x38000000u \
+    -Wl,--defsym=FLASH_START=0x10000000,--defsym=RAM_START=0x38000000
+build "$TMP/armv8m-csim.elf" $V8 -DBOARD_NRF54L15=1
 
 failed=0
 compare armv7m nrf52840-dk mps2-an385 || failed=1
+compare armv8m nrf54l15-dk mps2-an505 || failed=1
 exit $failed

@@ -17,12 +17,19 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
   with 8 regions. A refused data access or instruction fetch gives a precise
   MemManage fault, and so does an exception frame that cannot be written or
   read (`MSTKERR`, `MUNSTKERR`), which is how a stack guard is hit in an
-  interrupt. The ARMv8-M MPU of the nRF54L15 is not there yet
-  ([`docs/design/mpu-plan.md`](docs/design/mpu-plan.md)). Firmware that found
+  interrupt ([`docs/design/mpu-plan.md`](docs/design/mpu-plan.md)). Firmware that found
   no MPU before now sets it up: the timing of Zephyr images for these chips
   changes slightly, and since code runs in the interpreter while the MPU is
   on, Zephyr firmware that computes all the time runs about five times slower.
   `CSIM_ARM_MPU=0` gives a core without MPU, as before.
+- ARM: the ARMv8-M MPU of the nRF54L15, one for each security state, and the
+  stack limits `MSPLIM` and `PSPLIM`: an instruction or an exception entry
+  that would take the stack pointer below the limit gives a UsageFault
+  (`STKOF`). `TT` reports what the MPU permits. `MEMFAULTENA`, `USGFAULTENA`
+  and the MemManage and UsageFault bits of `CFSR` are banked between the
+  security states. Firmware that uses the MPU or a stack limit runs in the
+  interpreter; `CSIM_ARM_MPU=0` turns both off. The chip's number of regions
+  is assumed to be 8.
 
 ### Fixed
 - ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An

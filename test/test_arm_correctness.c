@@ -2669,17 +2669,20 @@ static void test_trustzone_bus_fault(void) {
      * a Non-secure write cannot clear the Secure world's BUSFAULTENA (which
      * decides BusFault vs HardFault) or reprioritise the BusFault. PRI_7
      * (SecureFault) is Secure-only whatever BFHFNMINS.
-     * NB the "clears the rest" and "PRI_4 taken" / "PRI_6 taken" checks pin
-     * this model, not the architecture: v8-M banks the other SHCSR enable
-     * bits and PRI_4/PRI_6 between the security states, and here they are
-     * one copy that both views write — a documented limitation
+     * MEMFAULTENA and USGFAULTENA are banked: each view has its own.
+     * NB the "PRI_4 taken" / "PRI_6 taken" checks pin this model, not the
+     * architecture: v8-M banks them between the security states, and here
+     * they are one copy that both views write — a documented limitation
      * (docs/design/trustzone-m-plan.md). */
     cpu.secure = false;
-    nvic.shcsr = ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | (1u << 16);   /* +MEMFAULTENA */
+    nvic.shcsr = ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | ARM_SHCSR_USGFAULTENA;
+    nvic.shcsr_ns = ARM_SHCSR_MEMFAULTENA;
     nvic.shpr[0] = 0x20; nvic.shpr[1] = 0x40; nvic.shpr[2] = 0x60; nvic.shpr[3] = 0x80;
-    assert_eq("NS view: SHCSR BusFault bits RAZ", 1u << 16, arm_read32(&cpu, 0xE000ED24));
-    arm_write32(&cpu, 0xE000ED24, 1u << 18);                    /* USGFAULTENA, clears the rest */
-    assert_eq("NS view: SHCSR BusFault bits WI", ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | (1u << 18),
+    assert_eq("NS view: SHCSR BusFault bits RAZ, own enable bits", 1u << 16, arm_read32(&cpu, 0xE000ED24));
+    arm_write32(&cpu, 0xE000ED24, ARM_SHCSR_USGFAULTENA);
+    assert_eq("NS view: its enable bits written", ARM_SHCSR_USGFAULTENA, nvic.shcsr_ns);
+    arm_write32(&cpu, 0xE000ED24, ARM_SHCSR_MEMFAULTENA);
+    assert_eq("NS view: SHCSR BusFault bits WI, S enable bits kept", ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | (1u << 18),
               nvic.shcsr);
     assert_eq("NS view: SHPR1.PRI_5 and PRI_7 RAZ", 0x00600020, arm_read32(&cpu, 0xE000ED18));
     arm_write32(&cpu, 0xE000ED18, 0xF0F0F0F0);
@@ -2693,9 +2696,11 @@ static void test_trustzone_bus_fault(void) {
     assert_eq("NS view: SHPR1.PRI_6 byte write taken", 0xA0, nvic.shpr[2]);
     nvic.aircr |= ARM_AIRCR_BFHFNMINS;
     assert_eq("NS view, BFHFNMINS: SHCSR BusFault bits visible",
-              ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | (1u << 18), arm_read32(&cpu, 0xE000ED24));
+              ARM_SHCSR_BUSFAULTENA | ARM_SHCSR_BUSFAULTPENDED | ARM_SHCSR_MEMFAULTENA,
+              arm_read32(&cpu, 0xE000ED24));
     arm_write32(&cpu, 0xE000ED24, 0);
-    assert_eq("NS view, BFHFNMINS: SHCSR BUSFAULTENA cleared", 0, nvic.shcsr);
+    assert_eq("NS view, BFHFNMINS: SHCSR BUSFAULTENA cleared", ARM_SHCSR_USGFAULTENA, nvic.shcsr);
+    assert_eq("NS view, BFHFNMINS: its enable bits cleared", 0, nvic.shcsr_ns);
     assert_eq("NS view, BFHFNMINS: SHPR1.PRI_5 visible", 0x40, (arm_read32(&cpu, 0xE000ED18) >> 8) & 0xFF);
     arm_write8(&cpu, 0xE000ED19, 0xA0);
     assert_eq("NS view, BFHFNMINS: SHPR1.PRI_5 written", 0xA0, nvic.shpr[1]);
@@ -2716,7 +2721,8 @@ static void test_trustzone_bus_fault(void) {
      * while BFHFNMINS is clear); SecureFault's are Secure-only always. */
     const uint32_t hfnmi = ARM_SHCSR_HARDFAULTACT | ARM_SHCSR_HARDFAULTPENDED | ARM_SHCSR_NMIACT;
     const uint32_t sf = ARM_SHCSR_SECUREFAULTACT | ARM_SHCSR_SECUREFAULTENA | ARM_SHCSR_SECUREFAULTPENDED;
-    nvic.shcsr = hfnmi | sf | (1u << 16);                        /* +MEMFAULTENA */
+    nvic.shcsr = hfnmi | sf;
+    nvic.shcsr_ns = ARM_SHCSR_MEMFAULTENA;
     cpu.secure = false;
     assert_eq("NS view: SHCSR HardFault/NMI/SecureFault bits RAZ", 1u << 16, arm_read32(&cpu, 0xE000ED24));
     arm_write32(&cpu, 0xE000ED24, 0);
@@ -4614,14 +4620,14 @@ static bool mpu_reference(const arm_cpu_t *cpu, uint32_t a, arm_mpu_access_t acc
     if (a >= 0xE0000000u && a <= 0xE00FFFFFu) return acc != ARM_MPU_EXEC;
     if (acc == ARM_MPU_EXEC && a >= 0xE0000000u) return false;
     for (int n = 7; n >= 0; n--) {
-        uint32_t r = cpu->mpu_rasr[n], log2 = ((r >> 1) & 31) + 1;
+        uint32_t r = cpu->mpu_rasr[0][n], log2 = ((r >> 1) & 31) + 1;
         if (!(r & 1) || log2 < 5) continue;
-        if (log2 < 32 && (a >> log2) != (cpu->mpu_rbar[n] >> log2)) continue;
+        if (log2 < 32 && (a >> log2) != (cpu->mpu_rbar[0][n] >> log2)) continue;
         if (log2 >= 8 && ((r >> 8) >> ((a >> (log2 - 3)) & 7) & 1)) continue;
         if (acc == ARM_MPU_EXEC && (r >> 28 & 1)) return false;
         return strchr(ap[priv][(r >> 24) & 7], acc == ARM_MPU_WRITE ? 'w' : 'r') != NULL;
     }
-    if (!priv || !(cpu->mpu_ctrl & 4)) return false;
+    if (!priv || !(cpu->mpu_ctrl[0] & 4)) return false;
     return acc != ARM_MPU_EXEC || a < 0x40000000u || (a >= 0x60000000u && a < 0xA0000000u);
 }
 
@@ -4637,12 +4643,12 @@ static void test_mpu_rules(void) {
     cpu.mpu_regions = 8;
     for (int round = 0; round < 4000; round++) {
         uint32_t near = mpu_rand(&seed);
-        cpu.mpu_ctrl = 1 | (mpu_rand(&seed) & 4);
+        cpu.mpu_ctrl[0] = 1 | (mpu_rand(&seed) & 4);
         for (int n = 0; n < 8; n++) {
             uint32_t r = mpu_rand(&seed);
             uint32_t log2 = round & 1 ? 5 + r % 28 : 5 + r % 10;
-            cpu.mpu_rbar[n] = (near ^ (mpu_rand(&seed) & (round & 1 ? 0xFFFFFFFFu : 0x3FFF))) & ~31u;
-            cpu.mpu_rasr[n] = (r & 0x17000000u) | (r & 0x40 ? r & 0xFF00 : 0) |
+            cpu.mpu_rbar[0][n] = (near ^ (mpu_rand(&seed) & (round & 1 ? 0xFFFFFFFFu : 0x3FFF))) & ~31u;
+            cpu.mpu_rasr[0][n] = (r & 0x17000000u) | (r & 0x40 ? r & 0xFF00 : 0) |
                               (log2 - 1) << 1 | ((r >> 7 & 7) != 0);
         }
         for (int i = 0; i < 30; i++) {
@@ -5149,6 +5155,557 @@ static void test_mpu_rom(void) {
     }
 }
 
+/* --- ARMv8-M: the MPU of each security state, and the stack limits --- */
+
+#define V8_UF     (CODE_BASE + 0xD0)     /* the UsageFault handler */
+#define V8_NS_SP  0x20003F00u
+#define NS_ALIAS  0x20000u               /* Secure code's view of the Non-secure registers */
+
+static void v8_region(arm_cpu_t *cpu, uint32_t view, uint32_t n, uint32_t base,
+                      uint32_t last, uint32_t ap_xn) {
+    arm_write32(cpu, MPU_REG(ARM_MPU_RNR) + view, n);
+    arm_write32(cpu, MPU_REG(ARM_MPU_RASR) + view, 0);
+    arm_write32(cpu, MPU_REG(ARM_MPU_RBAR) + view, base | ap_xn);
+    arm_write32(cpu, MPU_REG(ARM_MPU_RASR) + view, (last & ~31u) | 1);
+}
+
+/* Secure, privileged. Code and the lower half of SRAM are Non-secure. */
+static void v8_setup(arm_cpu_t *cpu, arm_nvic_t *nvic) {
+    priv_setup(cpu, nvic);
+    cpu->tz_enabled = cpu->secure = true;
+    cpu->num_io_regions--;               /* once more, with the Non-secure alias */
+    arm_nvic_init(nvic, cpu);
+    cpu->use_psp = false;
+    cpu->mpu_regions = 8;
+    cpu->mpu_v8 = true;
+    cpu->sau_sregions = 8;
+    cpu->sau_ctrl = ARM_SAU_CTRL_ENABLE;
+    cpu->sau_rbar[0] = 0x20000000;
+    cpu->sau_rlar[0] = (0x20003FFFu & ~0x1Fu) | ARM_SAU_RLAR_ENABLE;
+    cpu->sau_rbar[1] = ARM_FLASH_BASE & ~0x1Fu;
+    cpu->sau_rlar[1] = ((ARM_FLASH_BASE + 0xFFFFu) & ~0x1Fu) | ARM_SAU_RLAR_ENABLE;
+    cpu->vtor_s = cpu->vtor = ARM_FLASH_BASE;
+    cpu->msp_ns = V8_NS_SP;
+    nvic->shcsr = nvic->shcsr_ns = ARM_SHCSR_MEMFAULTENA | ARM_SHCSR_USGFAULTENA;
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_MEMMANAGE * 4, MPU_MM | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_USAGEFAULT * 4, V8_UF | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_SECUREFAULT * 4, V8_UF | 1);
+    write_thumb16(cpu, MPU_MM, 0x4770);
+    write_thumb16(cpu, V8_UF, 0x4770);
+    arm_update_access_checks(cpu);
+}
+
+/* Go to Non-secure state, as after BXNS. */
+static void v8_nonsecure(arm_cpu_t *cpu) {
+    write_thumb16(cpu, CODE_BASE + 0x30, 0x4704);        /* BXNS r0 */
+    cpu->reg[0] = CODE_BASE;
+    cpu->reg[ARM_PC] = CODE_BASE + 0x30;
+    arm_step(cpu, 1);
+    assert_true("now Non-secure", !cpu->secure);
+}
+
+static void test_mpu_v8_registers(void) {
+    if (verbose) printf("--- ARMv8-M MPU registers ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    v8_setup(&cpu, &nvic);
+    assert_eq("v8 MPU_TYPE", 0x800, arm_read32(&cpu, MPU_REG(ARM_MPU_TYPE)));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RNR), 5);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR), 0x2000101F);
+    assert_eq("v8 RBAR: no VALID bit", 5, arm_read32(&cpu, MPU_REG(ARM_MPU_RNR)));
+    assert_eq("v8 RBAR reads as written", 0x2000101F, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RASR), 0xFFFFFFFF);
+    assert_eq("v8 RLAR keeps the implemented bits", 0xFFFFFFEF,
+              arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    /* The aliases are regions 1 to 3 of the group of four, whatever RNR's
+     * lowest bits. */
+    for (uint32_t i = 1; i < 4; i++) {
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR) + 8 * i, 0x20000000 + 0x100 * i);
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RASR) + 8 * i, 0x20000040 + 0x100 * i);
+    }
+    for (uint32_t i = 1; i < 4; i++) {
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RNR), 4 + i);
+        assert_eq("v8 RBAR alias", 0x20000000 + 0x100 * i, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+        assert_eq("v8 RLAR alias", 0x20000040 + 0x100 * i, arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    }
+    arm_write32(&cpu, MPU_REG(ARM_MPU_MAIR0), 0x11223344);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_MAIR1), 0x55667788);
+    assert_eq("MAIR0", 0x11223344, arm_read32(&cpu, MPU_REG(ARM_MPU_MAIR0)));
+    assert_eq("MAIR1", 0x55667788, arm_read32(&cpu, MPU_REG(ARM_MPU_MAIR1)));
+
+    /* Two banks. */
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RNR), 2);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR), 0x20005000);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RNR) + NS_ALIAS, 2);
+    assert_eq("Non-secure RBAR is another", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR) + NS_ALIAS));
+    assert_eq("Non-secure MAIR0 is another", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_MAIR0) + NS_ALIAS));
+    v8_region(&cpu, NS_ALIAS, 2, 0x20001000, 0x200010FF, 2);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_MAIR0) + NS_ALIAS, 0x99);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 5);
+    assert_eq("Secure RBAR kept", 0x20005000, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+    assert_eq("Secure CTRL kept", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_CTRL)));
+    assert_true("the Non-secure MPU does not check Secure code", !cpu.access_checked);
+    v8_nonsecure(&cpu);
+    assert_eq("Non-secure code sees its RBAR", 0x20001002, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+    assert_eq("... CTRL", 5, arm_read32(&cpu, MPU_REG(ARM_MPU_CTRL)));
+    assert_eq("... MAIR0", 0x99, arm_read32(&cpu, MPU_REG(ARM_MPU_MAIR0)));
+    assert_true("... and is checked", cpu.mpu_on);
+    arm_cpu_reset(&cpu);
+    assert_eq("a reset turns both off", 0, cpu.mpu_ctrl[0] | cpu.mpu_ctrl[1]);
+    arm_cpu_destroy(&cpu);
+}
+
+static bool v8_reference(const arm_cpu_t *cpu, uint32_t a, arm_mpu_access_t acc, bool priv) {
+    if (a >= 0xE0000000u && a <= 0xE00FFFFFu) return acc != ARM_MPU_EXEC;
+    if (acc == ARM_MPU_EXEC && a >= 0xE0000000u) return false;
+    int hits = 0, hit = 0;
+    for (int n = 0; n < 8; n++)
+        if ((cpu->mpu_rasr[1][n] & 1) && a >= (cpu->mpu_rbar[1][n] & ~31u) &&
+            a <= (cpu->mpu_rasr[1][n] | 31u)) {
+            hits++;
+            hit = n;
+        }
+    if (hits > 1) return false;
+    if (hits == 1) {
+        uint32_t r = cpu->mpu_rbar[1][hit];
+        if (!priv && !(r & 2)) return false;             /* AP[0]: unprivileged too */
+        if (acc == ARM_MPU_WRITE) return !(r & 4);       /* AP[1]: read-only */
+        return acc == ARM_MPU_READ || !(r & 1);
+    }
+    if (!priv || !(cpu->mpu_ctrl[1] & 4)) return false;
+    return acc != ARM_MPU_EXEC || a < 0x40000000u || (a >= 0x60000000u && a < 0xA0000000u);
+}
+
+static void test_mpu_v8_rules(void) {
+    if (verbose) printf("--- ARMv8-M MPU region rules ---\n");
+    static arm_cpu_t cpu;
+    uint32_t seed = 0x7654321, wrong = 0, outside = 0, permitted = 0, total = 0;
+    cpu.mpu_regions = 8;
+    cpu.mpu_v8 = cpu.tz_enabled = cpu.secure = true;
+    for (int round = 0; round < 4000; round++) {
+        uint32_t near = mpu_rand(&seed);
+        cpu.mpu_ctrl[1] = 1 | (mpu_rand(&seed) & 4);
+        for (int n = 0; n < 8; n++) {
+            uint32_t r = mpu_rand(&seed), size = r >> 8 & (round & 1 ? 0xFFFFFF : 0x7FF);
+            uint32_t base = near ^ (mpu_rand(&seed) & (round & 1 ? 0xFFFFFFFFu : 0x3FFF));
+            cpu.mpu_rbar[1][n] = base;                   /* any AP, XN, SH */
+            /* Now and then the end lies before the start: no region. */
+            cpu.mpu_rasr[1][n] = ((base + (r & 0x10 ? size : 0u - size)) & ~31u) |
+                                 (r & 0xE) | ((r >> 5 & 7) < 3);
+            cpu.mpu_rbar[0][n] = 0;                      /* the other bank forbids all */
+            cpu.mpu_rasr[0][n] = 0xFFFFFFE1u;
+        }
+        for (int i = 0; i < 30; i++) {
+            uint32_t a = near ^ (mpu_rand(&seed) & (i % 3 ? 0x3FFFu : 0xFFFFFFFFu));
+            if (i == 0) a = 0xDFFFFFF0u + (near & 0x1F);
+            if (i == 1) a = 0xE00FFFF0u + (near & 0x1F);
+            if (i >= 2 && i < 10) a = (cpu.mpu_rasr[1][i - 2] | 31u) + (near & 1);
+            if (i >= 10 && i < 18) a = (cpu.mpu_rbar[1][i - 10] & ~31u) - (near & 1);
+            arm_mpu_access_t acc = (arm_mpu_access_t)(mpu_rand(&seed) % 3);
+            bool priv = mpu_rand(&seed) & 1;
+            arm_mpu_window_t w;
+            bool ok = arm_mpu_permits(&cpu, a, acc, priv, &w);
+            total++;
+            permitted += ok;
+            wrong += ok != v8_reference(&cpu, a, acc, priv);
+            if (a - w.base >= w.len && w.len != 0xFFFFFFFFu) outside++;
+            uint32_t in[4] = { w.base, w.base + w.len - 1, w.base + mpu_rand(&seed) % w.len,
+                               w.base + mpu_rand(&seed) % w.len };
+            for (int k = 0; k < 4; k++)
+                wrong += ok != v8_reference(&cpu, in[k], acc, priv);
+        }
+    }
+    assert_eq("v8 MPU rules: differences from the reference", 0, wrong);
+    assert_eq("v8 MPU rules: address outside its window", 0, outside);
+    assert_true("v8 MPU rules: both answers occur", permitted > total / 10 && permitted < total * 9 / 10);
+}
+
+static void test_mpu_v8_states(void) {
+    if (verbose) printf("--- ARMv8-M MPU and the security states ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    v8_setup(&cpu, &nvic);
+    v8_region(&cpu, 0, 0, 0x20001000, 0x200010FF, 4);         /* Secure: read-only */
+    v8_region(&cpu, NS_ALIAS, 0, 0x20001100, 0x200011FF, 4);  /* Non-secure: the next block */
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 5);
+    write_thumb16(&cpu, CODE_BASE, 0x6008);                   /* STR r0, [r1] */
+
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.reg[1] = 0x20001100;
+    arm_step(&cpu, 1);
+    assert_eq("Secure write, refused by the other MPU only", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.reg[1] = 0x20001000;
+    arm_step(&cpu, 1);
+    assert_eq("Secure write, refused", MPU_MM, cpu.reg[ARM_PC]);
+    assert_true("... handler is Secure", cpu.secure);
+    assert_eq("... Secure CFSR", 0x82, arm_read32(&cpu, 0xE000ED28));
+    assert_eq("... Secure MMFAR", 0x20001000, arm_read32(&cpu, 0xE000ED34));
+    assert_eq("... Non-secure CFSR", 0, arm_read32(&cpu, 0xE002ED28));
+    arm_write32(&cpu, 0xE000ED28, 0xFFFFFFFF);
+    cpu.xpsr = 1u << 24;
+    nvic.active_exception = 0;
+
+    v8_nonsecure(&cpu);
+    cpu.reg[1] = 0x20001000;
+    arm_step(&cpu, 1);
+    assert_eq("Non-secure write, refused by the other MPU only", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.reg[1] = 0x20001104;
+    arm_step(&cpu, 1);
+    assert_eq("Non-secure write, refused", MPU_MM, cpu.reg[ARM_PC]);
+    assert_true("... handler is Non-secure", !cpu.secure);
+    assert_eq("... Non-secure CFSR", 0x82, arm_read32(&cpu, 0xE000ED28));
+    assert_eq("... Non-secure MMFAR", 0x20001104, arm_read32(&cpu, 0xE000ED34));
+    assert_eq("... Secure CFSR", 0, cpu.cfsr);
+    arm_write32(&cpu, 0xE000ED28, 0x82);
+    assert_eq("... cleared by writing ones", 0, cpu.cfsr_ns);
+
+    /* MemManage enabled in the Secure bank only: HardFault, which is Secure
+     * while AIRCR.BFHFNMINS is 0. */
+    cpu.xpsr = 1u << 24;
+    nvic.active_exception = 0;
+    nvic.shcsr_ns = 0;
+    cpu.reg[ARM_PC] = CODE_BASE;
+    arm_step(&cpu, 1);
+    assert_eq("not enabled for Non-secure: HardFault", PRIV_HF, cpu.reg[ARM_PC]);
+    assert_true("... Secure", cpu.secure);
+    /* That does not turn the Non-secure MPU off, only the Secure one. */
+    assert_true("HardFault: Secure MPU off", !arm_mpu_applies(&cpu, true));
+    assert_true("HardFault: Non-secure MPU on", arm_mpu_applies(&cpu, false));
+    arm_cpu_destroy(&cpu);
+
+    /* A Non-secure access to Secure memory is a SecureFault, also where its
+     * MPU refuses it. */
+    v8_setup(&cpu, &nvic);
+    v8_region(&cpu, NS_ALIAS, 0, 0x20005000, 0x200050FF, 4);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 5);
+    write_thumb16(&cpu, CODE_BASE, 0x6008);
+    v8_nonsecure(&cpu);
+    cpu.reg[1] = 0x20005000;
+    arm_step(&cpu, 1);
+    assert_eq("SecureFault goes first", EXC_SECUREFAULT, (int)(cpu.xpsr & 0x1FF));
+    assert_eq("... no MemManage", 0, cpu.cfsr_ns | cpu.cfsr);
+    arm_cpu_destroy(&cpu);
+
+    /* The gateway instruction lies in Secure memory: the Non-secure MPU, here
+     * with one region and no default map, has no say. */
+    v8_setup(&cpu, &nvic);
+    cpu.sau_rbar[2] = 0x20006000;
+    cpu.sau_rlar[2] = 0x20006000 | ARM_SAU_RLAR_NSC | ARM_SAU_RLAR_ENABLE;
+    arm_write32(&cpu, 0x20006000, 0xE97FE97F);                /* SG */
+    v8_region(&cpu, NS_ALIAS, 0, CODE_BASE, CODE_BASE + 0xFF, 6);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 1);
+    write_thumb16(&cpu, CODE_BASE, 0x4708);                   /* BX r1 */
+    v8_nonsecure(&cpu);
+    cpu.reg[1] = 0x20006001;
+    arm_step(&cpu, 2);
+    assert_true("SG past the Non-secure MPU", cpu.secure);
+    assert_eq("... PC", 0x20006004, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+
+    /* What the Secure MPU permitted a moment ago says nothing about the
+     * Non-secure one. */
+    v8_setup(&cpu, &nvic);
+    v8_region(&cpu, NS_ALIAS, 0, 0x20001100, 0x200011FF, 4);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 5);
+    write_thumb16(&cpu, CODE_BASE, 0x6008);                   /* STR r0, [r1] */
+    write_thumb16(&cpu, CODE_BASE + 2, 0x4704);               /* BXNS r0 */
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.reg[0] = CODE_BASE;
+    cpu.reg[1] = 0x20001104;
+    arm_step(&cpu, 1);
+    assert_eq("Secure write permitted", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    arm_step(&cpu, 2);
+    assert_eq("the same, Non-secure: refused", MPU_MM, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+
+    /* Execute-never. */
+    v8_setup(&cpu, &nvic);
+    v8_region(&cpu, 0, 0, 0x20000000, 0x20007FFF, 3);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+    write_thumb16(&cpu, CODE_BASE, 0x4708);                   /* BX r1 */
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.reg[1] = 0x20005001;
+    arm_step(&cpu, 2);
+    assert_eq("code in RAM: MemManage", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... IACCVIOL", 1, cpu.cfsr);
+    arm_cpu_destroy(&cpu);
+}
+
+static uint32_t v8_tt(arm_cpu_t *cpu, uint32_t addr, uint32_t a_t) {
+    write_thumb32(cpu, CODE_BASE, 0xE841, (uint16_t)(0xF000 | a_t << 6));   /* TT r0, r1 */
+    cpu->reg[1] = addr;
+    cpu->reg[ARM_PC] = CODE_BASE;
+    arm_step(cpu, 1);
+    return cpu->reg[0] & ~0x2FF00u;                           /* without the SAU region */
+}
+
+static void test_mpu_v8_tt(void) {
+    if (verbose) printf("--- TT and the MPU ---\n");
+    enum { TT = 0, TTT = 1, TTA = 2, TTAT = 3 };
+    enum { MR = 1 << 16, R = 1 << 18, RW = 1 << 19, NSR = 1 << 20, NSRW = 1 << 21, S = 1 << 22 };
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    v8_setup(&cpu, &nvic);
+    assert_eq("TT, MPU off", R | RW | NSR | NSRW, v8_tt(&cpu, 0x20001000, TT));
+    v8_region(&cpu, 0, 3, 0x20001000, 0x200010FF, 0);         /* privileged only */
+    v8_region(&cpu, 0, 4, 0x20005000, 0x200050FF, 4);         /* privileged read-only */
+    v8_region(&cpu, NS_ALIAS, 5, 0x20001000, 0x200010FF, 6);  /* read-only */
+    v8_region(&cpu, NS_ALIAS, 6, 0x20001100, 0x200011FF, 0);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL) + NS_ALIAS, 5);
+    assert_eq("TT", MR | 3 | R | RW | NSR | NSRW, v8_tt(&cpu, 0x20001000, TT));
+    assert_eq("TTT", MR | 3, v8_tt(&cpu, 0x20001000, TTT));
+    assert_eq("TTA", MR | 5 | R | NSR, v8_tt(&cpu, 0x20001000, TTA));
+    assert_eq("TTAT", MR | 5 | R | NSR, v8_tt(&cpu, 0x20001000, TTAT));
+    assert_eq("TTA, privileged only", MR | 6 | R | RW | NSR | NSRW, v8_tt(&cpu, 0x20001100, TTA));
+    assert_eq("TTAT, privileged only", MR | 6, v8_tt(&cpu, 0x20001100, TTAT));
+    cpu.control_ns = 1;
+    assert_eq("TTA, unprivileged there", MR | 6, v8_tt(&cpu, 0x20001100, TTA));
+    cpu.control_ns = 0;
+    assert_eq("TT, Secure memory", MR | 4 | R | S, v8_tt(&cpu, 0x20005000, TT));
+    assert_eq("TT, no region", R | RW | S, v8_tt(&cpu, 0x20006000, TT));
+    assert_eq("TTT, no region", S, v8_tt(&cpu, 0x20006000, TTT));
+    v8_region(&cpu, 0, 6, 0x20005000, 0x200050FF, 4);
+    assert_eq("TT, two regions", S, v8_tt(&cpu, 0x20005000, TT));
+    cpu.control_s = 1;
+    arm_update_access_checks(&cpu);
+    v8_region(&cpu, 0, 6, 0, 0, 0);
+    cpu.mpu_ctrl[1] = 0;
+    arm_update_access_checks(&cpu);
+    assert_eq("TT, unprivileged: nothing", S, v8_tt(&cpu, 0x20005000, TT));
+    arm_cpu_destroy(&cpu);
+}
+
+static void test_stack_limit(void) {
+    if (verbose) printf("--- Stack limits ---\n");
+    /* Instructions that move SP. With SP at `sp` and the limit at 0x20006800,
+     * is the instruction refused? r1 = 0x40, r2 = 0x200067F8, r3 = 0x20006800,
+     * r4 = -0x40. */
+    static const struct { const char *name; uint16_t hw1, hw2; uint32_t sp; bool refused; } t[] = {
+        { "PUSH {r0,r1}, fits",       0xB403, 0xBF00, 0x20006808, false },
+        { "PUSH {r0,r1}",             0xB403, 0xBF00, 0x20006804, true },
+        { "PUSH {r0,lr}",             0xB501, 0xBF00, 0x20006804, true },
+        { "SUB SP, #64, fits",        0xB090, 0xBF00, 0x20006840, false },
+        { "SUB SP, #64",              0xB090, 0xBF00, 0x2000683C, true },
+        { "ADD SP, #64, still below", 0xB010, 0xBF00, 0x200067BC, true },
+        { "ADD SP, #64, to above",    0xB010, 0xBF00, 0x200067F0, false },
+        { "POP {r0,r1}",              0xBC03, 0xBF00, 0x20006800, false },
+        { "POP {r0,r1}, below",       0xBC03, 0xBF00, 0x200067FC, true },
+        { "ADD SP, r4, fits",         0x44A5, 0xBF00, 0x20006840, false },
+        { "ADD SP, r4",               0x44A5, 0xBF00, 0x2000683C, true },
+        { "MOV SP, r3",               0x469D, 0xBF00, 0x20006900, false },
+        { "MOV SP, r2",               0x4695, 0xBF00, 0x20006900, true },
+        { "STMDB SP!, {r0-r8}, fits", 0xE92D, 0x01FF, 0x20006824, false },
+        { "STMDB SP!, {r0-r8}",       0xE92D, 0x01FF, 0x20006820, true },
+        { "STMDB SP, {r0-r8}",        0xE90D, 0x01FF, 0x20006820, false },
+        { "LDMIA SP!, {r5,r8}",       0xE8BD, 0x0120, 0x20006800, false },
+        { "LDMIA SP!, {r5,r8}, below",0xE8BD, 0x0120, 0x200067F8, true },
+        { "LDMIA SP, {r5,r8}, below", 0xE89D, 0x0120, 0x200067F8, false },
+        { "STR r0, [SP, #-8]!, fits", 0xF84D, 0x0D08, 0x20006808, false },
+        { "STR r0, [SP, #-8]!",       0xF84D, 0x0D08, 0x20006804, true },
+        { "STR r0, [SP], #-8",        0xF84D, 0x0908, 0x20006804, true },
+        { "STR r0, [SP, #-8]",        0xF84D, 0x0C08, 0x20006804, false },
+        { "LDR r0, [SP], #4",         0xF85D, 0x0B04, 0x20006800, false },
+        { "LDR r0, [SP], #4, below",  0xF85D, 0x0B04, 0x200067FC, true },
+        { "STRB r0, [SP, #-8]!",      0xF80D, 0x0D08, 0x20006804, true },
+        { "STRH r0, [SP, #-8]!",      0xF82D, 0x0D08, 0x20006804, true },
+        { "LDRSH r0, [SP, #-8]!",     0xF93D, 0x0D08, 0x20006804, true },
+        { "STR r0, [SP, #0xD08]",     0xF8CD, 0x0D08, 0x20006000, false },
+        { "STRD r0, r1, [SP, #-8]!, fits", 0xE96D, 0x0102, 0x20006808, false },
+        { "STRD r0, r1, [SP, #-8]!",  0xE96D, 0x0102, 0x20006804, true },
+        { "STRD r0, r1, [SP, #-8]",   0xE94D, 0x0102, 0x20006804, false },
+        { "LDRD r0, r1, [SP], #8, below", 0xE8FD, 0x0102, 0x200067F8, true },
+        { "LDRD r0, r1, [SP], #8",    0xE8FD, 0x0102, 0x20006800, false },
+        { "SUB.W SP, SP, #0x400, fits", 0xF5AD, 0x6D80, 0x20006C00, false },
+        { "SUB.W SP, SP, #0x400",     0xF5AD, 0x6D80, 0x20006BFC, true },
+        { "ADD.W SP, SP, #0x400",     0xF50D, 0x6D80, 0x200063FC, true },
+        { "ADD.W SP, SP, #0x400, to above", 0xF50D, 0x6D80, 0x20006400, false },
+        { "SUBS.W SP, SP, #0x400",    0xF5BD, 0x6D80, 0x20006BFC, true },
+        { "SUBW SP, SP, #0x804, fits", 0xF6AD, 0x0D04, 0x20007004, false },
+        { "SUBW SP, SP, #0x804",      0xF6AD, 0x0D04, 0x20007000, true },
+        { "ADDW SP, SP, #0x804",      0xF60D, 0x0D04, 0x20005FF8, true },
+        { "SUB.W r0, SP, #0x400",     0xF5AD, 0x6080, 0x20006BFC, false },
+        { "SUB.W SP, SP, r1, LSL #2, fits", 0xEBAD, 0x0D81, 0x20006900, false },
+        { "SUB.W SP, SP, r1, LSL #2", 0xEBAD, 0x0D81, 0x200068FC, true },
+        { "SUB.W SP, SP, r1, LSR #3", 0xEBAD, 0x0DD1, 0x20006804, true },
+        { "SUB.W SP, SP, r1, LSR #3, fits", 0xEBAD, 0x0DD1, 0x20006808, false },
+        { "ADD.W SP, SP, r4, ASR #3", 0xEB0D, 0x0DE4, 0x20006804, true },
+        { "ADD.W SP, SP, r4, ASR #3, fits", 0xEB0D, 0x0DE4, 0x20006808, false },
+        { "MOV.W SP, r2",             0xEA4F, 0x0D02, 0x20006900, true },
+        { "MOV.W SP, r3",             0xEA4F, 0x0D03, 0x20006900, false },
+        { "MOV r0, r2",               0x4610, 0xBF00, 0x20006000, false },
+        { "MSR MSP, r2",              0xF382, 0x8808, 0x20006900, false },
+        { "VPUSH {d8}, fits",         0xED2D, 0x8B02, 0x20006808, false },
+        { "VPUSH {d8}",               0xED2D, 0x8B02, 0x20006804, true },
+        { "VPOP {d8}, below",         0xECBD, 0x8B02, 0x200067F8, true },
+        { "VPOP {d8}",                0xECBD, 0x8B02, 0x20006800, false },
+        { "VSTR d8, [SP, #-8]",       0xED0D, 0x8B02, 0x20006804, false },
+    };
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    char what[96];
+    for (size_t i = 0; i < sizeof(t) / sizeof(t[0]); i++) {
+        for (int on = 0; on < 2; on++) {
+            v8_setup(&cpu, &nvic);
+            write_thumb32(&cpu, CODE_BASE - 8, 0xF385, 0x880A);   /* MSR MSPLIM, r5 */
+            write_thumb32(&cpu, CODE_BASE - 4, 0xF386, 0x880B);   /* MSR PSPLIM, r6 */
+            cpu.reg[5] = 0x20006800 * (uint32_t)on;
+            cpu.reg[6] = 0x20007800;                              /* not the active one */
+            cpu.reg[ARM_PC] = CODE_BASE - 8;
+            arm_step(&cpu, 2);
+            write_thumb32(&cpu, CODE_BASE, t[i].hw1, t[i].hw2);
+            cpu.reg[1] = 0x40;
+            cpu.reg[2] = 0x200067F8;
+            cpu.reg[3] = 0x20006800;
+            cpu.reg[4] = 0u - 0x40u;
+            cpu.reg[ARM_SP] = t[i].sp;
+            arm_write32(&cpu, (t[i].sp & ~3u) - 4, 0x5AFE5AFE);
+            arm_step(&cpu, 1);
+            bool refused = (cpu.xpsr & 0x1FF) == EXC_USAGEFAULT;
+            snprintf(what, sizeof(what), "%s%s", t[i].name, on ? "" : " (no limit)");
+            assert_eq(what, on && t[i].refused, refused);
+            if (refused) {
+                assert_eq("... CFSR = STKOF", 0x100000, cpu.cfsr);
+                assert_eq("... handler", V8_UF, cpu.reg[ARM_PC]);
+                assert_eq("... nothing written below", 0x5AFE5AFE,
+                          t[i].sp - 4 < 0x20006800 ? arm_read32(&cpu, (t[i].sp & ~3u) - 4)
+                                                   : 0x5AFE5AFE);
+            }
+            arm_cpu_destroy(&cpu);
+        }
+    }
+
+    /* Each register alone turns the checks on and off. */
+    for (uint32_t psp = 0; psp < 2; psp++) {
+        v8_setup(&cpu, &nvic);
+        write_thumb32(&cpu, CODE_BASE, 0xF385, (uint16_t)(0x880A + psp));   /* MSR xSPLIM, r5 */
+        cpu.reg[5] = 0x20006800;
+        arm_step(&cpu, 1);
+        assert_true("a limit turns the checks on", cpu.sp_limited && cpu.access_checked);
+        cpu.reg[5] = 0;
+        cpu.reg[ARM_PC] = CODE_BASE;
+        arm_step(&cpu, 1);
+        assert_true("... and 0 off", !cpu.sp_limited && !cpu.access_checked);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* An instruction that an IT block skips does not count. */
+    for (int taken = 0; taken < 2; taken++) {
+        v8_setup(&cpu, &nvic);
+        cpu.msplim_s = 0x20006800;
+        arm_update_access_checks(&cpu);
+        write_thumb16(&cpu, CODE_BASE, 0xBF08);              /* IT EQ */
+        write_thumb16(&cpu, CODE_BASE + 2, 0xB403);          /* PUSHEQ {r0, r1} */
+        cpu.reg[ARM_PC] = CODE_BASE;
+        cpu.reg[ARM_SP] = 0x20006804;
+        cpu.xpsr = 1u << 24 | (taken ? 1u << 30 : 0);
+        arm_step(&cpu, 2);
+        assert_eq("PUSH in an IT block", taken, (cpu.xpsr & 0x1FF) == EXC_USAGEFAULT);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* The limit of the process stack; it does not hold in Handler mode. */
+    v8_setup(&cpu, &nvic);
+    write_thumb16(&cpu, CODE_BASE, 0xB403);
+    write_thumb16(&cpu, V8_UF, 0xB403);                      /* PUSH, on the main stack */
+    cpu.use_psp = true;
+    cpu.control_s = 2;
+    cpu.psplim_s = 0x20006800;
+    arm_update_access_checks(&cpu);
+    cpu.msp = 0x20005000;
+    cpu.reg[ARM_SP] = 0x20006804;
+    arm_step(&cpu, 1);
+    assert_eq("process stack: refused", V8_UF, cpu.reg[ARM_PC]);
+    assert_eq("... SP stops at the limit", 0x20006800, cpu.psp);
+    assert_eq("... the handler's stack", 0x20005000, cpu.reg[ARM_SP]);
+    arm_step(&cpu, 1);
+    assert_eq("... and its PUSH works", 0x20004FF8, cpu.reg[ARM_SP]);
+    arm_cpu_destroy(&cpu);
+
+    /* No room for the frame of an exception: its contents are not written. */
+    static const struct { const char *name; uint32_t sp; bool enabled; int prio; int first; } e[] = {
+        { "SVC, the frame fits",      0x20006820, true, 0x80, EXC_SVCALL },
+        { "SVC, fault first",         0x2000681C, true, 0x80, EXC_USAGEFAULT },
+        { "SVC of higher priority",   0x2000681C, true, 0x00, EXC_SVCALL },
+        { "SVC, fault not enabled",   0x2000681C, false, 0x00, EXC_HARDFAULT },
+    };
+    for (size_t i = 0; i < sizeof(e) / sizeof(e[0]); i++) {
+        v8_setup(&cpu, &nvic);
+        cpu.msplim_s = 0x20006800;
+        arm_update_access_checks(&cpu);
+        nvic.shpr[EXC_SVCALL - 4] = (uint8_t)e[i].prio;
+        nvic.shpr[EXC_USAGEFAULT - 4] = 0x40;
+        if (!e[i].enabled) nvic.shcsr = 0;
+        write_thumb16(&cpu, CODE_BASE, 0xDF00);
+        arm_write32(&cpu, 0x200067FC, 0x5AFE5AFE);
+        cpu.reg[ARM_SP] = e[i].sp;
+        arm_step(&cpu, 1);
+        bool fits = i == 0;
+        assert_eq(e[i].name, e[i].first, (int)(cpu.xpsr & 0x1FF));
+        assert_eq("... CFSR", fits ? 0 : 0x100000, cpu.cfsr);
+        assert_eq("... HFSR", e[i].first == EXC_HARDFAULT ? 0x40000000 : 0, cpu.hfsr);
+        assert_eq("... SP", 0x20006800, cpu.reg[ARM_SP]);
+        assert_eq("... nothing written below", 0x5AFE5AFE, arm_read32(&cpu, 0x200067FC));
+        if (!fits) assert_true("... nor at the limit", arm_read32(&cpu, 0x20006818) != CODE_BASE + 2);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* CCR.STKOFHFNMIGN: HardFault and NMI run below the limit. */
+    for (int ignore = 0; ignore < 2; ignore++) {
+        v8_setup(&cpu, &nvic);
+        cpu.msplim_s = 0x20006800;
+        arm_update_access_checks(&cpu);
+        nvic.shcsr = 0;                                      /* UsageFault not enabled */
+        nvic.ccr = ignore ? ARM_CCR_STKOFHFNMIGN : 0;
+        write_thumb16(&cpu, CODE_BASE, 0xB403);
+        write_thumb16(&cpu, PRIV_HF, 0xB403);
+        cpu.reg[ARM_SP] = 0x20006804;
+        arm_step(&cpu, 1);
+        assert_eq("not enabled: HardFault", PRIV_HF, cpu.reg[ARM_PC]);
+        cpu.cfsr = 0;
+        arm_step(&cpu, 1);
+        assert_eq("STKOFHFNMIGN", ignore ? 0 : 0x100000, cpu.cfsr);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* The Non-secure limits hold for Non-secure code only, and are reported
+     * in its registers. */
+    v8_setup(&cpu, &nvic);
+    write_thumb32(&cpu, CODE_BASE, 0xF385, 0x888A);          /* MSR MSPLIM_NS, r5 */
+    cpu.reg[5] = 0x20003E00;
+    cpu.reg[ARM_PC] = CODE_BASE;
+    arm_step(&cpu, 1);
+    assert_true("the Non-secure limit does not check Secure code", !cpu.access_checked);
+    write_thumb16(&cpu, CODE_BASE, 0xB403);
+    cpu.msp_ns = 0x20003E04;
+    v8_nonsecure(&cpu);
+    assert_true("... but Non-secure code", cpu.sp_limited);
+    arm_step(&cpu, 1);
+    assert_eq("Non-secure stack: refused", V8_UF, cpu.reg[ARM_PC]);
+    assert_true("... handler is Non-secure", !cpu.secure);
+    assert_eq("... CFSR", 0x100000, arm_read32(&cpu, 0xE000ED28));
+    assert_eq("... Secure CFSR", 0, cpu.cfsr);
+    arm_cpu_destroy(&cpu);
+
+    /* BLXNS pushes two words on the Secure stack. */
+    v8_setup(&cpu, &nvic);
+    cpu.msplim_s = 0x20006800;
+    arm_update_access_checks(&cpu);
+    write_thumb16(&cpu, CODE_BASE, 0x4784);                  /* BLXNS r0 */
+    cpu.reg[0] = CODE_BASE + 0x20;
+    cpu.reg[ARM_SP] = 0x20006804;
+    arm_step(&cpu, 1);
+    assert_true("BLXNS: refused, still Secure", cpu.secure);
+    assert_eq("... UsageFault", V8_UF, cpu.reg[ARM_PC]);
+    arm_cpu_reset(&cpu);
+    assert_true("a reset clears the limits", !cpu.sp_limited);
+    arm_cpu_destroy(&cpu);
+}
+
 int run_arm_correctness_tests(int v) {
     printf("=== ARM Cortex-M3/M4 Correctness Tests ===\n\n");
     passed = 0;
@@ -5179,6 +5736,11 @@ int run_arm_correctness_tests(int v) {
     test_mpu_fetch();
     test_mpu_stacking();
     test_mpu_rom();
+    test_mpu_v8_registers();
+    test_mpu_v8_rules();
+    test_mpu_v8_states();
+    test_mpu_v8_tt();
+    test_stack_limit();
     test_ldmdb();
     test_bit_field_ops();
     test_ldaex_stlex();

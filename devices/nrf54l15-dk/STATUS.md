@@ -354,8 +354,9 @@ Explicitly **not** part of this port:
   `TRUSTZONE_SECURE_BUILD=0` is the default. Modelling SAU/IDAU,
   secure stack pointer banking, and the secure-call instructions is a
   separate, much bigger port.
-- **MPU**. Contiki rarely enables the MPU; if it does on nrf54l15 we
-  add only what firmware programs.
+- **MPU**. Modelled since, with the stack limits: see
+  [`docs/design/mpu-plan.md`](../../docs/design/mpu-plan.md). The number of
+  regions (8) is assumed, not read from a chip.
 - **Crypto accelerator (CRACEN)**. Not needed for plain RPL-UDP. Add
   if TSCH-encrypted firmware shows up later.
 - **External chips on derivative boards**. The XIAO has an RF

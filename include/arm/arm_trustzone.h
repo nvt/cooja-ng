@@ -69,7 +69,8 @@ void arm_sau_uniform_window(const arm_cpu_t *cpu, uint32_t addr,
 /* Build the ARMv8-M TT/TTT/TTA/TTAT response word for `addr`. `alt` selects
  * the alternate (Non-secure) domain view (TTA/TTAT), only meaningful from
  * Secure state. Reports the Secure (S), SAU region, and R/RW attributes. */
-uint32_t arm_tt_response(const arm_cpu_t *cpu, uint32_t addr, bool alt);
+uint32_t arm_tt_response(const arm_cpu_t *cpu, uint32_t addr, bool alt,
+                         bool unprivileged);
 
 /* Default IDAU: everything non-secure, nothing exempt (i.e. attribution is
  * left entirely to the SAU). SoCs with a hardware IDAU (nRF54L15 SPU) install

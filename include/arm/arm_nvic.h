@@ -41,6 +41,10 @@
 #define ARM_SHCSR_NMIACT           (1u << 5)
 #define ARM_SHCSR_BUSFAULTPENDED   (1u << 14)
 #define ARM_SHCSR_MEMFAULTENA      (1u << 16)
+#define ARM_CCR_STKOFHFNMIGN       (1u << 10)  /* no stack limit in HardFault and NMI */
+#define ARM_SHCSR_USGFAULTENA      (1u << 18)
+/* Banked between the security states (arm_nvic_t.shcsr_ns). */
+#define ARM_SHCSR_BANKED (ARM_SHCSR_MEMFAULTENA | ARM_SHCSR_USGFAULTENA)
 #define ARM_SHCSR_BUSFAULTENA      (1u << 17)
 #define ARM_SHCSR_SECUREFAULTENA   (1u << 19)
 #define ARM_SHCSR_SECUREFAULTPENDED (1u << 20)
@@ -63,6 +67,8 @@
 #define ARM_CFSR_MUNSTKERR    (1u << 3)    /* MMFSR: frame not read on return */
 #define ARM_CFSR_MSTKERR      (1u << 4)    /* MMFSR: frame not written on entry */
 #define ARM_CFSR_MMARVALID    (1u << 7)    /* MMFSR: MMFAR holds its address */
+#define ARM_CFSR_STKOF        (1u << 20)   /* UFSR: stack limit (ARMv8-M) */
+#define ARM_CFSR_BFSR         0x0000FF00u  /* the part that is not banked */
 #define ARM_CFSR_PRECISERR    (1u << 9)    /* BFSR.PRECISERR */
 #define ARM_CFSR_BFARVALID    (1u << 15)   /* BFSR.BFARVALID */
 #define ARM_HFSR_FORCED       (1u << 30)
@@ -114,6 +120,7 @@ typedef struct arm_nvic {
     uint32_t  scr;        /* System Control Register */
     uint32_t  ccr;        /* Configuration and Control Register */
     uint32_t  shcsr;      /* System Handler Control and State */
+    uint32_t  shcsr_ns;           /* ARM_SHCSR_BANKED bits of the Non-secure bank */
 
     /* Currently active exception (0 = Thread mode) */
     int       active_exception;
@@ -171,6 +178,8 @@ void arm_nvic_check_pending(arm_nvic_t *nvic);
 /* The pending exception that can run now, no longer pending, or -1. The
  * caller enters it. */
 int arm_nvic_take_pending(arm_nvic_t *nvic);
+/* Is the fault with this SHCSR enable bit enabled for the current state? */
+bool arm_nvic_fault_enabled(const arm_nvic_t *nvic, uint32_t enable);
 /* Make an exception pending without entering it. */
 void arm_nvic_pend(arm_nvic_t *nvic, int exception_num);
 

@@ -36,6 +36,7 @@ typedef struct arm_config {
     bool has_trustzone;
     /* Regions of the memory protection unit (arm_mpu.c), 0 = none modelled. */
     uint8_t mpu_regions;
+    bool mpu_v8;                /* ... with the region rules of ARMv8-M */
     /* Peripherals are reachable through two aliases: 0x5xxx_xxxx (Secure)
      * and 0x4xxx_xxxx (Non-secure), as on the Nordic nRF54L/nRF53 IDAU
      * scheme. The SoC registers each peripheral once at its 0x5 base; the

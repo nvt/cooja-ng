@@ -399,13 +399,34 @@ bool __attribute__((noinline)) arm_cpu_is_privileged(const arm_cpu_t *cpu) {
 
 void __attribute__((noinline)) arm_update_access_checks(arm_cpu_t *cpu) {
     bool privileged = arm_cpu_is_privileged(cpu);
-    bool mpu_on = arm_mpu_applies(cpu);
+    bool mpu_on = arm_mpu_applies(cpu, cpu->secure);
     if (privileged != cpu->mpu_privileged || mpu_on != cpu->mpu_on) {
         cpu->mpu_privileged = privileged;
         cpu->mpu_on = mpu_on;
         cpu->fetch_ok_len = 0;
     }
-    cpu->access_checked = (cpu->tz_enabled && !cpu->secure) || !privileged || mpu_on;
+    cpu->sp_limited = !cpu->no_sp_limits &&
+        (cpu->secure ? cpu->msplim_s | cpu->psplim_s : cpu->msplim_ns | cpu->psplim_ns) != 0;
+    cpu->access_checked = (cpu->tz_enabled && !cpu->secure) || !privileged || mpu_on ||
+                          cpu->sp_limited;
+}
+
+static inline bool arm_sp_is_psp(const arm_cpu_t *cpu);
+
+/* The limit of the active stack pointer (ARMv8-M), 0 = none. */
+static uint32_t arm_sp_limit(const arm_cpu_t *cpu) {
+    if (!cpu->sp_limited) return 0;
+    if (cpu->nvic && (((arm_nvic_t *)cpu->nvic)->ccr & ARM_CCR_STKOFHFNMIGN) &&
+        arm_negative_priority(cpu, cpu->secure))
+        return 0;
+    if (arm_sp_is_psp(cpu)) return cpu->secure ? cpu->psplim_s : cpu->psplim_ns;
+    return cpu->secure ? cpu->msplim_s : cpu->msplim_ns;
+}
+
+/* The bank of CFSR for the MemManage and UsageFault bits of the current
+ * security state. BusFault's are always in cfsr. */
+static uint32_t *arm_cfsr(arm_cpu_t *cpu) {
+    return cpu->tz_enabled && !cpu->secure ? &cpu->cfsr_ns : &cpu->cfsr;
 }
 
 void arm_drop_access_windows(arm_cpu_t *cpu) {
@@ -796,10 +817,12 @@ void arm_cpu_init(arm_cpu_t *cpu, const arm_config_t *config) {
     cpu->vtor_default = config->vtor_default;
     cpu->tz_enabled   = config->has_trustzone;  /* ARMv8-M security extension */
     {
-        /* CSIM_ARM_MPU=0: a core without MPU, to see whether it is what
-         * makes a firmware behave differently. */
+        /* CSIM_ARM_MPU=0: a core without MPU and stack limits, to see
+         * whether they are what makes a firmware behave differently. */
         const char *e = getenv("CSIM_ARM_MPU");
-        cpu->mpu_regions = e && atoi(e) == 0 ? 0 : config->mpu_regions;
+        cpu->no_sp_limits = e && atoi(e) == 0;
+        cpu->mpu_regions = cpu->no_sp_limits ? 0 : config->mpu_regions;
+        cpu->mpu_v8 = config->mpu_v8;
     }
     cpu->io_ns_alias  = config->periph_ns_alias;
     cpu->cpuid        = config->cpuid;
@@ -1064,7 +1087,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->sfar = 0;
     cpu->secure_fault_pending = false;
     cpu->secure_fault_undo = false;
-    cpu->cfsr = cpu->hfsr = cpu->bfar = cpu->mmfar_ns = 0;
+    cpu->cfsr = cpu->cfsr_ns = cpu->hfsr = cpu->bfar = cpu->mmfar_ns = 0;
     cpu->fault_addr = 0;
     cpu->insn_fault = ARM_INSN_FAULT_NONE;
     cpu->insn_snap_valid = false;
@@ -1259,7 +1282,7 @@ static void arm_tz_load_sp_bank(arm_cpu_t *cpu, bool secure) {
 static void arm_switch_security_state(arm_cpu_t *cpu, bool to_secure) {
     if (!cpu->tz_enabled || cpu->secure == to_secure)
         return;
-    cpu->fetch_ok_len = 0;   /* re-check on the new state's first fetch */
+    arm_drop_access_windows(cpu);   /* re-check on the new state's first fetch */
     arm_tz_save_sp_bank(cpu, cpu->secure);
     cpu->secure = to_secure;
     arm_tz_load_sp_bank(cpu, to_secure);
@@ -1330,27 +1353,31 @@ static bool arm_frame_refused(arm_cpu_t *cpu, uint32_t sp, bool write) {
                            arm_mpu_refuses(cpu, sp + 28, write));
 }
 
-/* The exception that reports a frame the MPU refused: MemManage, or HardFault
- * if that is not enabled or cannot preempt what runs now. */
+/* The exception that reports a frame that cannot be used: `fault`, or
+ * HardFault if that is not enabled or cannot preempt what runs now. */
 static int arm_frame_fault(arm_cpu_t *cpu, uint32_t cfsr) {
     arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
-    cpu->cfsr |= cfsr;                       /* it names no address */
-    if (nv && (nv->shcsr & ARM_SHCSR_MEMFAULTENA) &&
-        arm_nvic_get_priority(nv, EXC_MEMMANAGE) < arm_nvic_execution_priority(nv))
-        return EXC_MEMMANAGE;
+    bool limit = cfsr == ARM_CFSR_STKOF;
+    int fault = limit ? EXC_USAGEFAULT : EXC_MEMMANAGE;
+    *arm_cfsr(cpu) |= cfsr;                  /* it names no address */
+    if (nv && arm_nvic_fault_enabled(nv, limit ? ARM_SHCSR_USGFAULTENA : ARM_SHCSR_MEMFAULTENA) &&
+        arm_nvic_get_priority(nv, fault) < arm_nvic_execution_priority(nv))
+        return fault;
     cpu->hfsr |= ARM_HFSR_FORCED;
     return EXC_HARDFAULT;
 }
 
-/* Exception entry with the MPU on. If the frame at sp cannot be written, the
- * fault competes with the exception that was being entered (a derived
- * exception): the one with the higher priority runs, on this same frame, and
- * the other stays pending. Returns the exception to enter. */
-static int __attribute__((noinline, cold)) arm_frame_not_written(arm_cpu_t *cpu, int exc) {
+/* Exception entry with a frame that cannot be written: refused by the MPU
+ * (MSTKERR) or below the stack limit (STKOF). The fault competes with the
+ * exception that was being entered (a derived exception): the one with the
+ * higher priority runs, on this same frame, and the other stays pending.
+ * Returns the exception to enter. */
+static int __attribute__((noinline, cold)) arm_frame_not_written(arm_cpu_t *cpu, int exc,
+                                                                 uint32_t cfsr) {
     arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
     if (!nv) return exc;
     nv->active_exception = (int)(cpu->xpsr & 0x1FFu);   /* not entered yet */
-    int fault = arm_frame_fault(cpu, ARM_CFSR_MSTKERR);
+    int fault = arm_frame_fault(cpu, cfsr);
     int fault_prio = arm_nvic_get_priority(nv, fault);
     int exc_prio = arm_nvic_get_priority(nv, exc);
     int first = fault, second = exc;
@@ -1363,41 +1390,75 @@ static int __attribute__((noinline, cold)) arm_frame_not_written(arm_cpu_t *cpu,
     return first;
 }
 
+/* The security state an exception is taken to. SecureFault always targets
+ * Secure; other system exceptions keep the current state. */
+static bool arm_exception_targets_secure(arm_cpu_t *cpu, int exception_num) {
+    if (!cpu->tz_enabled) return false;
+    if (exception_num == EXC_SECUREFAULT) return true;
+    if ((exception_num == EXC_NMI || exception_num == EXC_HARDFAULT ||
+         exception_num == EXC_BUSFAULT) && cpu->nvic)
+        return arm_nvic_bfhfnmi_secure((arm_nvic_t *)cpu->nvic);
+    if (exception_num >= 16 && cpu->nvic)
+        return arm_nvic_targets_secure((arm_nvic_t *)cpu->nvic, exception_num);
+    return cpu->secure;
+}
+
+static void arm_count_exception(arm_cpu_t *cpu, int exception_num, uint32_t pc) {
+    if (exception_num <= 0 || exception_num >= 16) return;
+    cpu->exc_entry_count[exception_num]++;
+    if (exception_num >= EXC_HARDFAULT && exception_num <= EXC_SECUREFAULT) {
+        cpu->last_fault_exc = exception_num;
+        cpu->last_fault_pc = pc;
+        cpu->last_fault_bg_secure = cpu->secure;
+    }
+}
+
+/* Start a handler. The frame is on the stack of the code it interrupts, and
+ * LR holds EXC_RETURN. */
+static void arm_run_handler(arm_cpu_t *cpu, int exception_num, bool target_secure) {
+    /* Enter Handler mode (set IPSR) before any security banking, so SP
+     * selection correctly resolves to MSP. */
+    cpu->xpsr = (cpu->xpsr & ~0x1FFu) | (exception_num & 0x1FF);
+    cpu->xpsr |= (1u << 24); /* Thumb bit */
+    arm_update_access_checks(cpu);   /* Handler mode is privileged */
+
+    /* ARMv8-M: if the handler runs in the other security state, bank across
+     * (the frame is on the background stack) and fetch from that state's
+     * vector table. */
+    /* The background security state travels in EXC_RETURN.S, so nested
+     * cross-domain exceptions (S thread -> NS handler -> S handler) unwind
+     * correctly; the old single-level flag lost the outer crossing. */
+    if (cpu->tz_enabled && target_secure != cpu->secure) {
+        arm_switch_security_state(cpu, target_secure);
+        if (target_secure)
+            cpu->tz_secexc_count++;
+        arm_tz_trace(cpu, "exc-cross", (uint32_t)exception_num, cpu->reg[ARM_LR]);
+    }
+    uint32_t vtor = (cpu->tz_enabled && target_secure) ? cpu->vtor_s : cpu->vtor;
+
+    /* Load vector */
+    uint32_t vector = arm_read32(cpu, vtor + exception_num * 4);
+    cpu->reg[ARM_PC] = vector & ~1u;
+}
+
 void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
     if (__builtin_expect(cpu->idle.state == ARM_IDLE_DRY, 0)) {
         arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
         return;
     }
-    bool frame_refused = arm_frame_refused(cpu, (cpu->reg[ARM_SP] & ~7u) - 32, true);
-    if (__builtin_expect(frame_refused, 0))
-        exception_num = arm_frame_not_written(cpu, exception_num);
-    if (exception_num > 0 && exception_num < 16) {
-        cpu->exc_entry_count[exception_num]++;
-        if (exception_num >= EXC_HARDFAULT && exception_num <= EXC_SECUREFAULT) {
-            cpu->last_fault_exc = exception_num;
-            cpu->last_fault_pc = cpu->reg[ARM_PC];
-            cpu->last_fault_bg_secure = cpu->secure;
-        }
-    }
+    uint32_t sp_limit = arm_sp_limit(cpu);
+    bool below_limit = (cpu->reg[ARM_SP] & ~7u) - 32 < sp_limit;
+    bool frame_refused = !below_limit &&
+                         arm_frame_refused(cpu, (cpu->reg[ARM_SP] & ~7u) - 32, true);
+    if (__builtin_expect(below_limit || frame_refused, 0))
+        exception_num = arm_frame_not_written(cpu, exception_num,
+                                              below_limit ? ARM_CFSR_STKOF : ARM_CFSR_MSTKERR);
+    arm_count_exception(cpu, exception_num, cpu->reg[ARM_PC]);
     /* ARMv8-M: an exception may target Secure or Non-secure. The background
      * frame is stacked on the CURRENT (background) stack; then, if the handler
-     * runs in the other security state, we bank across. SecureFault always
-     * targets Secure; other exceptions keep the current domain until NVIC
-     * target-security banking (Step 5). Entirely gated on tz_enabled. */
+     * runs in the other security state, we bank across. */
     bool tz_bg_secure = cpu->secure;
-    bool target_secure = false;
-    if (cpu->tz_enabled) {
-        if (exception_num == EXC_SECUREFAULT)
-            target_secure = true;
-        else if ((exception_num == EXC_NMI || exception_num == EXC_HARDFAULT ||
-                  exception_num == EXC_BUSFAULT) && cpu->nvic)
-            target_secure = arm_nvic_bfhfnmi_secure((arm_nvic_t *)cpu->nvic);
-        else if (exception_num >= 16 && cpu->nvic)
-            target_secure = arm_nvic_targets_secure(
-                (arm_nvic_t *)cpu->nvic, exception_num);
-        else
-            target_secure = cpu->secure;   /* system exceptions: current domain */
-    }
+    bool target_secure = arm_exception_targets_secure(cpu, exception_num);
 
     /* Push exception frame on the ACTIVE stack (PSP or MSP). */
     bool from_psp = arm_sp_is_psp(cpu);
@@ -1415,7 +1476,9 @@ void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
     saved_xpsr |= ((uint32_t)((cpu->it_state >> 2) & 0x3F) << 10);
     if (sp_align) saved_xpsr |= (1u << 9); /* Mark alignment padding */
 
-    if (__builtin_expect(frame_refused, 0)) {
+    if (__builtin_expect(below_limit, 0)) {
+        sp = sp_limit;       /* nothing is written, and SP stops at the limit */
+    } else if (__builtin_expect(frame_refused, 0)) {
         /* What the MPU permits is written; the stack pointer moves anyway. */
         const uint32_t frame[8] = {
             cpu->reg[0], cpu->reg[1], cpu->reg[2], cpu->reg[3], cpu->reg[12],
@@ -1464,29 +1527,7 @@ void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
         cpu->reg[ARM_LR] = er;
     }
 
-    /* Enter Handler mode (set IPSR) before any security banking, so SP
-     * selection correctly resolves to MSP. */
-    cpu->xpsr = (cpu->xpsr & ~0x1FFu) | (exception_num & 0x1FF);
-    cpu->xpsr |= (1u << 24); /* Thumb bit */
-    arm_update_access_checks(cpu);   /* Handler mode is privileged */
-
-    /* ARMv8-M: if the handler runs in the other security state, bank across
-     * (the frame was stacked on the background stack above) and fetch from
-     * that state's vector table. Record the background state for return. */
-    /* The background security state travels in EXC_RETURN.S, so nested
-     * cross-domain exceptions (S thread -> NS handler -> S handler) unwind
-     * correctly; the old single-level flag lost the outer crossing. */
-    if (cpu->tz_enabled && target_secure != tz_bg_secure) {
-        arm_switch_security_state(cpu, target_secure);
-        if (target_secure)
-            cpu->tz_secexc_count++;
-        arm_tz_trace(cpu, "exc-cross", (uint32_t)exception_num, cpu->reg[ARM_LR]);
-    }
-    uint32_t vtor = (cpu->tz_enabled && target_secure) ? cpu->vtor_s : cpu->vtor;
-
-    /* Load vector */
-    uint32_t vector = arm_read32(cpu, vtor + exception_num * 4);
-    cpu->reg[ARM_PC] = vector & ~1u;
+    arm_run_handler(cpu, exception_num, target_secure);
 
     if (__builtin_expect(cpu->cpu_off, 0)) {
         cpu->cpu_off = false; /* Wake from WFI */
@@ -1540,17 +1581,13 @@ static bool __attribute__((noinline)) arm_unstack_refused(arm_cpu_t *cpu, uint32
         exc = arm_frame_fault(cpu, ARM_CFSR_MUNSTKERR);
     }
     if (nv) nv->active_exception = exc;
-    if (exc < 16) cpu->exc_entry_count[exc]++;
-    if (exc >= EXC_HARDFAULT && exc <= EXC_SECUREFAULT) {
-        cpu->last_fault_exc = exc;
-        cpu->last_fault_pc = exc_return;
-        cpu->last_fault_bg_secure = cpu->secure;
-    }
+    arm_count_exception(cpu, exc, exc_return);
+    bool target_secure = arm_exception_targets_secure(cpu, exc);
+    if (cpu->tz_enabled)                     /* EXC_RETURN.ES */
+        exc_return = (exc_return & ~1u) | target_secure;
     cpu->reg[ARM_LR] = exc_return;
     cpu->it_state = 0;
-    cpu->xpsr = (cpu->xpsr & ~0x1FFu) | (uint32_t)exc;
-    arm_update_access_checks(cpu);
-    cpu->reg[ARM_PC] = arm_read32(cpu, cpu->vtor + (uint32_t)exc * 4) & ~1u;
+    arm_run_handler(cpu, exc, target_secure);
     cpu->cycles += 12;
     arm_exc_trace("tail-chain", (uint32_t)exc, cpu->reg[ARM_SP], cpu->reg[ARM_PC]);
     return true;
@@ -1588,7 +1625,7 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
     bool ret_psp = (exc_return & 0x4u) != 0;
     uint32_t sp = ret_psp ? cpu->psp : cpu->msp;
 
-    if (__builtin_expect(cpu->mpu_ctrl != 0, 0) &&
+    if (__builtin_expect(cpu->mpu_ctrl[cpu->secure] != 0, 0) &&
         arm_unstack_refused(cpu, sp, exc_return))
         return;
 
@@ -2247,7 +2284,7 @@ static void __attribute__((noinline, cold)) arm_set_faultmask(arm_cpu_t *cpu) {
  * nor is lockup: a fault inside HardFault enters HardFault again. */
 static void arm_take_fault(arm_cpu_t *cpu, int exc, uint32_t enable) {
     arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
-    if (nv && ((enable && !(nv->shcsr & enable)) ||
+    if (nv && ((enable && !arm_nvic_fault_enabled(nv, enable)) ||
                arm_nvic_get_priority(nv, exc) >= arm_nvic_execution_priority(nv))) {
         exc = EXC_HARDFAULT;
         cpu->hfsr |= ARM_HFSR_FORCED;
@@ -2286,8 +2323,9 @@ static void __attribute__((noinline, cold)) arm_take_insn_fault(arm_cpu_t *cpu) 
     }
     arm_insn_undo(cpu);
     if (fault == ARM_INSN_FAULT_MEM) {
-        cpu->cfsr |= ARM_CFSR_DACCVIOL | ARM_CFSR_MMARVALID;
-        cpu->bfar = cpu->fault_addr;     /* MMFAR is the same register */
+        *arm_cfsr(cpu) |= ARM_CFSR_DACCVIOL | ARM_CFSR_MMARVALID;
+        if (cpu->tz_enabled && !cpu->secure) cpu->mmfar_ns = cpu->fault_addr;
+        else cpu->bfar = cpu->fault_addr;    /* MMFAR is the same register */
         arm_take_fault(cpu, EXC_MEMMANAGE, ARM_SHCSR_MEMFAULTENA);
         return;
     }
@@ -2332,8 +2370,9 @@ static bool __attribute__((noinline, cold)) arm_fetch_refused(arm_cpu_t *cpu, ui
                    fetch16(cpu, pc) == 0xE97Fu && fetch16(cpu, pc + 2) == 0xE97Fu) {
             /* SG: executes and switches to Secure. The window stays empty,
              * so nothing else in the callable region is ever taken on
-             * trust. */
-            len = 0;
+             * trust. The Non-secure MPU has no say in Secure memory. */
+            cpu->fetch_ok_len = 0;
+            return false;
         } else {
             /* INVEP names no address: no SFAR, no SFARVALID. */
             arm_tz_trace(cpu, "fetch-invep", pc, (uint32_t)attr);
@@ -2362,7 +2401,7 @@ static bool __attribute__((noinline, cold)) arm_fetch_refused(arm_cpu_t *cpu, ui
             cpu->fetch_ok_len = 0;
             for (int i = 0; i < cpu->dbg_skip_n; i++)
                 cpu->dbg_skip[i].started = false;
-            cpu->cfsr |= ARM_CFSR_IACCVIOL;
+            *arm_cfsr(cpu) |= ARM_CFSR_IACCVIOL;
             arm_take_fault(cpu, EXC_MEMMANAGE, ARM_SHCSR_MEMFAULTENA);
             return true;
         }
@@ -2376,6 +2415,92 @@ static bool __attribute__((noinline, cold)) arm_fetch_refused(arm_cpu_t *cpu, ui
     cpu->fetch_ok_base = base;
     cpu->fetch_ok_len = len;
     return false;
+}
+
+/* Would the instruction at pc move SP below the limit of the active stack
+ * (ARMv8-M)? Then it does not run at all, so nothing is written below the
+ * limit, and UsageFault STKOF is taken. Checked are the instructions that
+ * push, pop or do arithmetic on SP; MSR is not. One that raises SP is
+ * checked with the old value, so it faults if that is below the limit. */
+static bool __attribute__((noinline)) arm_stack_limit_hit(arm_cpu_t *cpu, uint32_t pc) {
+    uint32_t limit = arm_sp_limit(cpu), sp = cpu->reg[ARM_SP], low = 0;
+    if (limit == 0) return false;
+    uint16_t hw1 = fetch16(cpu, pc);
+
+    if (hw1 < 0xE800u) {
+        if ((hw1 & 0xFE00u) == 0xB400u) {                   /* PUSH */
+            low = sp - 4u * (uint32_t)__builtin_popcount(hw1 & 0x1FFu);
+        } else if ((hw1 & 0xFF80u) == 0xB080u) {            /* SUB SP, #imm7 */
+            low = sp - ((hw1 & 0x7Fu) << 2);
+        } else if ((hw1 & 0xFF80u) == 0xB000u) {            /* ADD SP, #imm7 */
+            low = sp + ((hw1 & 0x7Fu) << 2);
+        } else if ((hw1 & 0xFE00u) == 0xBC00u) {            /* POP */
+            low = sp;
+        } else if ((hw1 & 0xFF87u) == 0x4485u) {            /* ADD SP, Rm */
+            low = sp + cpu->reg[(hw1 >> 3) & 0xF];
+        } else if ((hw1 & 0xFF87u) == 0x4685u) {            /* MOV SP, Rm */
+            low = cpu->reg[(hw1 >> 3) & 0xF];
+        } else if ((hw1 & 0xFF87u) == 0x4784u && cpu->secure &&
+                   !(cpu->reg[(hw1 >> 3) & 0xF] & 1u)) {    /* BLXNS */
+            low = sp - 8;
+        } else {
+            return false;
+        }
+    } else {
+        uint16_t hw2 = fetch16(cpu, pc + 2);
+        uint32_t imm8 = hw2 & 0xFFu;
+        bool up = (hw1 & 0x80u) != 0;
+        if ((hw1 & 0xFFCFu) == 0xE90Du && (hw1 & 0x20u)) {  /* STMDB, LDMDB SP! */
+            low = sp - 4u * (uint32_t)__builtin_popcount(hw2);
+        } else if ((hw1 & 0xFFEFu) == 0xE8ADu) {            /* STMIA, LDMIA SP! */
+            low = sp;
+        } else if ((hw1 & 0xFE6Fu) == 0xE86Du) {            /* STRD, LDRD with write-back */
+            low = up ? sp : sp - 4u * imm8;
+        } else if ((hw1 & 0xFE2Fu) == 0xEC2Du && (hw2 & 0x0E00u) == 0x0A00u) {
+            low = up ? sp : sp - 4u * imm8;                 /* VPUSH, VPOP, VSTM, VLDM SP! */
+        } else if ((hw1 & 0xFE8Fu) == 0xF80Du && (hw2 & 0x0900u) == 0x0900u) {
+            low = (hw2 & 0x200u) ? sp : sp - imm8;          /* STR, LDR with write-back */
+        } else if ((hw2 & 0x0F00u) == 0x0D00u) {            /* Rd = SP */
+            uint32_t imm12 = ((uint32_t)(hw1 & 0x400u) << 1) | ((hw2 >> 4) & 0x700u) | imm8;
+            int carry = 0;
+            uint32_t op = hw1 & 0xFFEFu & ~0x400u;
+            if (hw2 & 0x8000u) return false;
+            if (op == 0xF10Du || op == 0xF1ADu) {           /* ADD, SUB SP, #const */
+                uint32_t imm = thumb_expand_imm_c((uint16_t)imm12, &carry, 0);
+                low = op == 0xF10Du ? sp + imm : sp - imm;
+            } else if ((hw1 & 0xFBFFu) == 0xF20Du) {        /* ADDW, SUBW */
+                low = sp + imm12;
+            } else if ((hw1 & 0xFBFFu) == 0xF2ADu) {
+                low = sp - imm12;
+            } else if ((hw1 & 0xFFEFu) == 0xEB0Du || (hw1 & 0xFFEFu) == 0xEBADu ||
+                       ((hw1 & 0xFFEFu) == 0xEA4Fu)) {      /* ADD, SUB, MOV SP, Rm, shift */
+                int n = ((hw2 >> 10) & 0x1C) | ((hw2 >> 6) & 3);
+                uint32_t v = cpu->reg[hw2 & 0xF];
+                switch ((hw2 >> 4) & 3) {
+                    case 0: v <<= n; break;
+                    case 1: v = n ? v >> n : 0; break;
+                    case 2: v = (uint32_t)((int32_t)v >> (n ? n : 31)); break;
+                    case 3: v = n ? (v >> n) | (v << (32 - n))
+                                  : (v >> 1) | ((cpu->xpsr & APSR_C) ? 0x80000000u : 0); break;
+                }
+                low = (hw1 & 0xFFEFu) == 0xEA4Fu ? v
+                    : (hw1 & 0xFFEFu) == 0xEB0Du ? sp + v : sp - v;
+            } else {
+                return false;
+            }
+        } else {
+            return false;
+        }
+    }
+    if (low >= limit) return false;
+    if ((cpu->it_state & 0xFu) && !condition_passed(cpu, (cpu->it_state >> 4) & 0xF))
+        return false;
+
+    for (int i = 0; i < cpu->dbg_skip_n; i++)
+        cpu->dbg_skip[i].started = false;
+    *arm_cfsr(cpu) |= ARM_CFSR_STKOF;
+    arm_take_fault(cpu, EXC_USAGEFAULT, ARM_SHCSR_USGFAULTENA);
+    return true;
 }
 
 static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
@@ -2574,12 +2699,13 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
 #endif
         }
 
-        /* May this instruction be fetched? Looked up once per window over
+        /* May this instruction be fetched, and does it stay above the stack
+         * limit? The fetch is looked up once per window over
          * which the answer cannot change, so the ordinary path is one
          * predicted branch. */
         if (__builtin_expect(cpu->access_checked, 0) &&
-            pc - cpu->fetch_ok_base >= cpu->fetch_ok_len &&
-            arm_fetch_refused(cpu, pc)) {
+            ((pc - cpu->fetch_ok_base >= cpu->fetch_ok_len && arm_fetch_refused(cpu, pc)) ||
+             (cpu->sp_limited && arm_stack_limit_hit(cpu, pc)))) {
             cpu->instructions++;
             remaining--;
             continue;
@@ -3577,10 +3703,12 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                 int rn = hw1 & 0xF;
                 int rd = (hw2 >> 8) & 0xF;
                 bool alt = (hw2 >> 7) & 1;          /* A: alternate domain */
+                bool unprivileged = (hw2 >> 6) & 1; /* T */
                 if (rn != 15 && rd != 15 && rd != 13) {
                     /* TTA/TTAT (alt) are only valid from Secure state. */
                     bool ok = !alt || cpu->secure;
-                    cpu->reg[rd] = ok ? arm_tt_response(cpu, cpu->reg[rn], alt) : 0;
+                    cpu->reg[rd] = ok ? arm_tt_response(cpu, cpu->reg[rn], alt,
+                                                         unprivileged) : 0;
                 }
                 goto insn_done;
             }
@@ -4312,10 +4440,12 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                             case 0x0A: /* MSPLIM */
                                 if (cpu->tz_enabled && cpu->secure) cpu->msplim_s = val & ~7u;
                                 else                                cpu->msplim_ns = val & ~7u;
+                                arm_update_access_checks(cpu);
                                 break;
                             case 0x0B: /* PSPLIM */
                                 if (cpu->tz_enabled && cpu->secure) cpu->psplim_s = val & ~7u;
                                 else                                cpu->psplim_ns = val & ~7u;
+                                arm_update_access_checks(cpu);
                                 break;
                             /* ARMv8-M Non-secure banks — the secure world's
                              * TZ_NonSecure_SetMSP/CONTROL idiom before BLXNS to

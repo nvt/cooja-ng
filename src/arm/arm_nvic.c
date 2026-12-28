@@ -13,7 +13,8 @@
 
 /* SHCSR bits the Non-secure view reads as zero and cannot write:
  * SecureFault's always; BusFault's, HardFault's and NMI's while
- * AIRCR.BFHFNMINS keeps those exceptions Secure. The rest of SHCSR, like
+ * AIRCR.BFHFNMINS keeps those exceptions Secure. MEMFAULTENA and
+ * USGFAULTENA are banked (shcsr_ns). The rest of SHCSR, like
  * PRI_4/PRI_6/PRI_11/PRI_14/PRI_15, is banked between the security states
  * on ARMv8-M but single-copy here, shared by both views (a documented
  * limitation, docs/design/trustzone-m-plan.md). */
@@ -101,7 +102,7 @@ static int nvic_read(void *user_data, uint32_t addr) {
     }
 
     if (offset >= ARM_MPU_FIRST && offset <= ARM_MPU_LAST)
-        return (int)arm_mpu_reg_read(nvic->cpu, offset);
+        return (int)arm_mpu_reg_read(nvic->cpu, offset, nvic->cpu->tz_enabled && !ns);
 
     /* System Control Block */
     switch (offset) {
@@ -148,19 +149,19 @@ static int nvic_read(void *user_data, uint32_t addr) {
             return (int)((uint32_t)nvic->shpr[8] | ((uint32_t)nvic->shpr[9] << 8) |
                    ((uint32_t)nvic->shpr[10] << 16) | ((uint32_t)nvic->shpr[11] << 24));
         case SCB_SHCSR:
-            if (ns) return (int)(nvic->shcsr & ~shcsr_secure_only(nvic));
+            if (ns) return (int)((nvic->shcsr & ~shcsr_secure_only(nvic) & ~ARM_SHCSR_BANKED) |
+                                 nvic->shcsr_ns);
             return (int)nvic->shcsr;
         /* Fault status/address registers in the Non-secure view. MMFSR,
          * UFSR and MMFAR are banked between the security states; BFSR,
          * HFSR and BFAR are not, and are RAZ/WI from Non-secure while
          * AIRCR.BFHFNMINS is clear (BusFault and HardFault are then Secure
-         * exceptions). The model raises neither MemManage nor UsageFault on
-         * a core with the security extension,
-         * so the Non-secure MMFSR/UFSR banks read as zero; MMFAR_NS is
-         * stored so firmware reads back what it wrote. In the Secure view
+         * exceptions). In the Secure view
          * MMFAR and BFAR are one physical register, as on the board. */
         case SCB_CFSR:
-            if (nvic_bf_secure_only(nvic, ns)) return 0;
+            if (ns) return (int)(nvic->cpu->cfsr_ns |
+                                 (nvic_bf_secure_only(nvic, ns)
+                                      ? 0 : nvic->cpu->cfsr & ARM_CFSR_BFSR));
             return (int)nvic->cpu->cfsr;
         case SCB_HFSR:
             if (nvic_bf_secure_only(nvic, ns)) return 0;
@@ -263,7 +264,8 @@ static void nvic_write(void *user_data, uint32_t addr, uint32_t value) {
     }
 
     if (offset >= ARM_MPU_FIRST && offset <= ARM_MPU_LAST) {
-        arm_mpu_reg_write(nvic->cpu, offset, value, nvic->cpu->io_width);
+        arm_mpu_reg_write(nvic->cpu, offset, value, nvic->cpu->io_width,
+                          nvic->cpu->tz_enabled && !ns);
         return;
     }
 
@@ -350,12 +352,19 @@ static void nvic_write(void *user_data, uint32_t addr, uint32_t value) {
              * Non-secure code must not take that from the Secure world. */
             if (ns) {
                 uint32_t s_only = shcsr_secure_only(nvic);
+                nvic->shcsr_ns = value & ARM_SHCSR_BANKED;
+                s_only |= ARM_SHCSR_BANKED;
                 value = (value & ~s_only) | (nvic->shcsr & s_only);
             }
             nvic->shcsr = value;
             break;
         case SCB_CFSR:  /* write-1-to-clear; see the read side for the NS view */
-            if (nvic_bf_secure_only(nvic, ns)) break;
+            if (ns) {
+                nvic->cpu->cfsr_ns &= ~value;
+                if (!nvic_bf_secure_only(nvic, ns))
+                    nvic->cpu->cfsr &= ~(value & ARM_CFSR_BFSR);
+                break;
+            }
             nvic->cpu->cfsr &= ~value;
             break;
         case SCB_HFSR:
@@ -439,7 +448,7 @@ void arm_nvic_reset(arm_nvic_t *nvic) {
     nvic->aircr = 0;
     nvic->scr = 0;
     nvic->ccr = 0x200; /* STKALIGN=1 by default */
-    nvic->shcsr = 0;
+    nvic->shcsr = nvic->shcsr_ns = 0;
     nvic->active_exception = 0;
     nvic->sys_pending = 0;
     nvic->has_pending = false;
@@ -515,6 +524,11 @@ int arm_nvic_execution_priority(arm_nvic_t *nvic) {
 
 uint32_t arm_nvic_get_vector(arm_nvic_t *nvic, int exception_num) {
     return arm_read32(nvic->cpu, nvic->vtor + exception_num * 4);
+}
+
+bool arm_nvic_fault_enabled(const arm_nvic_t *nvic, uint32_t enable) {
+    bool ns = nvic->cpu->tz_enabled && !nvic->cpu->secure;
+    return ((ns && (enable & ARM_SHCSR_BANKED) ? nvic->shcsr_ns : nvic->shcsr) & enable) != 0;
 }
 
 void arm_nvic_pend(arm_nvic_t *nvic, int exception_num) {

@@ -335,14 +335,9 @@ nothing was ever refused. Now:
   `BX` / `POP` / `LDM` / `LDR pc` with writeback from Non-secure, and
   `BXNS` from Secure — because each snapshots before its first register
   write.
-  One effect inside an instruction the undo cannot cover:
-  a peripheral write handler that pends an interrupt enters it at once
-  (`arm_nvic_set_pending` → `arm_nvic_check_pending`), so a multi-beat
-  Non-secure store whose early beat raises an interrupt and whose later
-  beat is refused has the undo restore registers over the handler's entry.
-  No firmware issues such a store; deferring those pends to the
-  instruction boundary would move interrupt timing on every ARM platform,
-  so it is left as a known limit. From the
+  An interrupt that one beat of a multi-beat store raises waits until the
+  instruction has ended, so the undo of a later, refused beat does not meet
+  a handler that was already entered. From the
   Non-secure view CFSR, HFSR and BFAR are RAZ/WI while `AIRCR.BFHFNMINS` is
   clear, as are SHCSR's BusFault, HardFault and NMI state bits
   (BUSFAULTACT/PENDED/ENA, HARDFAULTACT/PENDED, NMIACT) and the BusFault
@@ -388,12 +383,12 @@ and the emulator models no Non-secure DMA master on the nRF54L15 at all (the
 console is Secure, the radio is driven by the Secure world), so there is
 nothing to enforce against until one exists. Also deferred: the security
 unit's clock sub-division (stored, not enforced), lazy floating-point state,
-banked priorities and banked SysTick, `AIRCR.PRIS`, and the Non-secure
-MMFSR/UFSR banks (no MemManage or UsageFault is ever raised).
+banked priorities and banked SysTick, and `AIRCR.PRIS`. The MPU of each
+state and the stack limits came later: see [`mpu-plan.md`](mpu-plan.md).
 
 Banking is a known limitation of the system-handler registers. ARMv8-M
 banks the rest of SHCSR (MemManage, UsageFault, SVCall, PendSV and SysTick
-state and enables) and the priorities PRI_4, PRI_6, PRI_11, PRI_14 and
+state; the two enable bits are banked here too) and the priorities PRI_4, PRI_6, PRI_11, PRI_14 and
 PRI_15 between the security states, because each state has its own
 SVCall, PendSV, SysTick, MemManage and UsageFault. Here there is one of
 each, so those bits and bytes are one copy that both views read and write:
