@@ -40,6 +40,7 @@
 #define ARM_SHCSR_SECUREFAULTACT   (1u << 4)
 #define ARM_SHCSR_NMIACT           (1u << 5)
 #define ARM_SHCSR_BUSFAULTPENDED   (1u << 14)
+#define ARM_SHCSR_MEMFAULTENA      (1u << 16)
 #define ARM_SHCSR_BUSFAULTENA      (1u << 17)
 #define ARM_SHCSR_SECUREFAULTENA   (1u << 19)
 #define ARM_SHCSR_SECUREFAULTPENDED (1u << 20)
@@ -57,6 +58,9 @@
 #define ARM_SHCSR_SF_BITS (ARM_SHCSR_SECUREFAULTACT | ARM_SHCSR_SECUREFAULTENA | \
                            ARM_SHCSR_SECUREFAULTPENDED)
 #define ARM_AIRCR_BFHFNMINS   (1u << 13)
+#define ARM_CFSR_IACCVIOL     (1u << 0)    /* MMFSR: refused fetch */
+#define ARM_CFSR_DACCVIOL     (1u << 1)    /* MMFSR: refused data access */
+#define ARM_CFSR_MMARVALID    (1u << 7)    /* MMFSR: MMFAR holds its address */
 #define ARM_CFSR_PRECISERR    (1u << 9)    /* BFSR.PRECISERR */
 #define ARM_CFSR_BFARVALID    (1u << 15)   /* BFSR.BFARVALID */
 #define ARM_HFSR_FORCED       (1u << 30)

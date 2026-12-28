@@ -5,9 +5,11 @@
 #include "arm_config.h"
 #include "arm_trustzone.h"
 #include "arm_nvic.h"
+#include "arm_mpu.h"
 #include "arm_platform.h"
 #include "ieee_802154.h"
 #include "nrf52840_soc.h"
+#include <stddef.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -4465,6 +4467,407 @@ static void test_unprivileged(void) {
     }
 }
 
+/* --- The ARMv7-M memory protection unit --- */
+#define MPU_MM    (CODE_BASE + 0xC0)     /* the MemManage handler */
+#define RASR(size_log2, ap, xn) \
+    (1u | (uint32_t)((size_log2) - 1) << 1 | (uint32_t)(ap) << 24 | (uint32_t)(xn) << 28)
+#define MPU_REG(o) (0xE000E000u + (o))
+
+static void mpu_region(arm_cpu_t *cpu, uint32_t n, uint32_t base, uint32_t rasr) {
+    arm_write32(cpu, MPU_REG(ARM_MPU_RNR), n);
+    arm_write32(cpu, MPU_REG(ARM_MPU_RBAR), base);
+    arm_write32(cpu, MPU_REG(ARM_MPU_RASR), rasr);
+}
+static void mpu_setup(arm_cpu_t *cpu, arm_nvic_t *nvic, uint32_t ctrl) {
+    priv_setup(cpu, nvic);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_MEMMANAGE * 4, MPU_MM | 1);
+    write_thumb16(cpu, MPU_MM, 0x4770);
+    nvic->shcsr |= ARM_SHCSR_MEMFAULTENA;
+    cpu->mpu_regions = 8;
+    arm_write32(cpu, MPU_REG(ARM_MPU_CTRL), ctrl);
+}
+
+static void test_mpu_registers(void) {
+    if (verbose) printf("--- MPU registers ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    mpu_setup(&cpu, &nvic, 0);
+    assert_eq("MPU_TYPE", 0x800, arm_read32(&cpu, MPU_REG(ARM_MPU_TYPE)));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR), 0x20001000 | 0x10 | 5);
+    assert_eq("RBAR.VALID selects the region", 5, arm_read32(&cpu, MPU_REG(ARM_MPU_RNR)));
+    assert_eq("RBAR reads the region number", 0x20001005,
+              arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR), 0x20002000 | 3);
+    assert_eq("RBAR without VALID keeps it", 0x20002005,
+              arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR)));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RASR), 0xFFFFFFFF);
+    assert_eq("RASR keeps the implemented bits", 0x173FFF3F,
+              arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    arm_write16(&cpu, MPU_REG(ARM_MPU_RASR) + 2, 0x0306);
+    assert_eq("RASR upper halfword", 0x0306FF3F, arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    arm_write8(&cpu, MPU_REG(ARM_MPU_RASR) + 1, 0x81);
+    assert_eq("RASR one byte", 0x0306813F, arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    for (uint32_t i = 0; i < 4; i++) {
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RBAR) + 8 * i, (i << 12) | 0x10 | i);
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RASR) + 8 * i, RASR(5 + i, 3, 0));
+    }
+    for (uint32_t i = 0; i < 4; i++) {
+        arm_write32(&cpu, MPU_REG(ARM_MPU_RNR), i);
+        assert_eq("RBAR alias", (i << 12) | i, arm_read32(&cpu, MPU_REG(ARM_MPU_RBAR) + 8 * i));
+        assert_eq("RASR alias", RASR(5 + i, 3, 0),
+                  arm_read32(&cpu, MPU_REG(ARM_MPU_RASR) + 8 * (3 - i)));
+    }
+    mpu_region(&cpu, 8, 0x20000000, RASR(10, 3, 0));
+    assert_eq("a region that is not there", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    mpu_region(&cpu, 0, 0x20000000, RASR(10, 3, 0));
+    static arm_cpu_t before;
+    size_t rest = offsetof(arm_cpu_t, mpu_window) + sizeof(cpu.mpu_window);
+    memcpy(&before, &cpu, sizeof(cpu));
+    for (uint32_t n = 8; n < 256; n++)
+        mpu_region(&cpu, n, 0x20003000, RASR(11, 2, 0));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_RNR), 0);
+    assert_eq("... changes no other", RASR(10, 3, 0), arm_read32(&cpu, MPU_REG(ARM_MPU_RASR)));
+    assert_true("... nor the state after them",
+                memcmp((char *)&before + rest, (char *)&cpu + rest, sizeof(cpu) - rest) == 0);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 0xFFFFFFFD);
+    assert_eq("CTRL", 5, arm_read32(&cpu, MPU_REG(ARM_MPU_CTRL)));
+    assert_true("CTRL.ENABLE turns the checks on", cpu.access_checked);
+    arm_cpu_reset(&cpu);
+    assert_eq("a reset turns the MPU off", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_CTRL)));
+    assert_true("... and the checks", !cpu.access_checked);
+    cpu.mpu_regions = 0;
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 1);
+    assert_eq("no MPU: MPU_TYPE", 0, arm_read32(&cpu, MPU_REG(ARM_MPU_TYPE)));
+    assert_true("no MPU: CTRL ignored", !cpu.access_checked);
+    arm_cpu_destroy(&cpu);
+}
+
+/* The region rules once more, for one address and without windows. */
+static bool mpu_reference(const arm_cpu_t *cpu, uint32_t a, arm_mpu_access_t acc, bool priv) {
+    static const char *const ap[2][8] = {
+        { "", "", "r", "rw", "", "", "r", "r" }, { "", "rw", "rw", "rw", "", "r", "r", "r" } };
+    if (a >= 0xE0000000u && a <= 0xE00FFFFFu) return acc != ARM_MPU_EXEC;
+    if (acc == ARM_MPU_EXEC && a >= 0xE0000000u) return false;
+    for (int n = 7; n >= 0; n--) {
+        uint32_t r = cpu->mpu_rasr[n], log2 = ((r >> 1) & 31) + 1;
+        if (!(r & 1) || log2 < 5) continue;
+        if (log2 < 32 && (a >> log2) != (cpu->mpu_rbar[n] >> log2)) continue;
+        if (log2 >= 8 && ((r >> 8) >> ((a >> (log2 - 3)) & 7) & 1)) continue;
+        if (acc == ARM_MPU_EXEC && (r >> 28 & 1)) return false;
+        return strchr(ap[priv][(r >> 24) & 7], acc == ARM_MPU_WRITE ? 'w' : 'r') != NULL;
+    }
+    if (!priv || !(cpu->mpu_ctrl & 4)) return false;
+    return acc != ARM_MPU_EXEC || a < 0x40000000u || (a >= 0x60000000u && a < 0xA0000000u);
+}
+
+static uint32_t mpu_rand(uint32_t *s) {
+    *s ^= *s << 13; *s ^= *s >> 17; *s ^= *s << 5;
+    return *s;
+}
+
+static void test_mpu_rules(void) {
+    if (verbose) printf("--- MPU region rules ---\n");
+    static arm_cpu_t cpu;
+    uint32_t seed = 0x1234567, wrong = 0, outside = 0, permitted = 0, total = 0;
+    cpu.mpu_regions = 8;
+    for (int round = 0; round < 4000; round++) {
+        uint32_t near = mpu_rand(&seed);
+        cpu.mpu_ctrl = 1 | (mpu_rand(&seed) & 4);
+        for (int n = 0; n < 8; n++) {
+            uint32_t r = mpu_rand(&seed);
+            uint32_t log2 = round & 1 ? 5 + r % 28 : 5 + r % 10;
+            cpu.mpu_rbar[n] = (near ^ (mpu_rand(&seed) & (round & 1 ? 0xFFFFFFFFu : 0x3FFF))) & ~31u;
+            cpu.mpu_rasr[n] = (r & 0x17000000u) | (r & 0x40 ? r & 0xFF00 : 0) |
+                              (log2 - 1) << 1 | ((r >> 7 & 7) != 0);
+        }
+        for (int i = 0; i < 30; i++) {
+            uint32_t a = near ^ (mpu_rand(&seed) & (i % 3 ? 0x3FFFu : 0xFFFFFFFFu));
+            if (i == 0) a = 0xDFFFFFF0u + (near & 0x1F);
+            if (i == 1) a = 0xE00FFFF0u + (near & 0x1F);
+            arm_mpu_access_t acc = (arm_mpu_access_t)(mpu_rand(&seed) % 3);
+            bool priv = mpu_rand(&seed) & 1;
+            arm_mpu_window_t w;
+            bool ok = arm_mpu_permits(&cpu, a, acc, priv, &w);
+            total++;
+            permitted += ok;
+            wrong += ok != mpu_reference(&cpu, a, acc, priv);
+            if (a - w.base >= w.len && w.len != 0xFFFFFFFFu) outside++;
+            /* The answer is the same all over the window. */
+            uint32_t in[4] = { w.base, w.base + w.len - 1, w.base + mpu_rand(&seed) % w.len,
+                               w.base + mpu_rand(&seed) % w.len };
+            for (int k = 0; k < 4; k++)
+                wrong += ok != mpu_reference(&cpu, in[k], acc, priv);
+        }
+    }
+    assert_eq("MPU rules: differences from the reference", 0, wrong);
+    assert_eq("MPU rules: address outside its window", 0, outside);
+    assert_true("MPU rules: both answers occur", permitted > total / 10 && permitted < total * 9 / 10);
+}
+
+/* Run the instruction(s) at CODE_BASE. */
+static void mpu_run(arm_cpu_t *cpu, uint16_t hw1, uint16_t hw2, int steps) {
+    write_thumb32(cpu, CODE_BASE, hw1, hw2);
+    cpu->reg[ARM_PC] = CODE_BASE;
+    cpu->reg[ARM_SP] = cpu->msp = PRIV_SP;
+    cpu->xpsr = 1u << 24;
+    ((arm_nvic_t *)cpu->nvic)->active_exception = 0;
+    cpu->cfsr = cpu->hfsr = cpu->bfar = 0;
+    arm_step(cpu, steps);
+}
+
+static void test_mpu_data(void) {
+    if (verbose) printf("--- MPU data accesses ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    mpu_setup(&cpu, &nvic, 5);                           /* PRIVDEFENA, ENABLE */
+    mpu_region(&cpu, 0, 0x20001000, RASR(8, 6, 0));      /* 256 bytes read-only */
+    arm_write32(&cpu, 0x200010FC, 0x11111111);
+    arm_write32(&cpu, 0x20001100, 0x22222222);
+
+    cpu.reg[0] = 0x55;
+    cpu.reg[1] = 0x200010FC;
+    mpu_run(&cpu, 0x6808, 0xBF00, 1);                    /* LDR r0, [r1] */
+    assert_eq("read from a read-only region", 0x11111111, cpu.reg[0]);
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);                    /* STR r0, [r1] */
+    assert_eq("write to it: MemManage", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... CFSR = DACCVIOL, MMARVALID", 0x82, arm_read32(&cpu, 0xE000ED28));
+    assert_eq("... MMFAR", 0x200010FC, arm_read32(&cpu, 0xE000ED34));
+    assert_eq("... stacked PC = the store", CODE_BASE, arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+    assert_eq("... no HardFault", 0, cpu.hfsr);
+    cpu.reg[1] = 0x20001100;
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("write next to it", 0x11111111, arm_read32(&cpu, 0x20001100));
+    cpu.reg[1] = 0x200010FC;                             /* right after a permitted write */
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("write to it again", MPU_MM, cpu.reg[ARM_PC]);
+
+    /* A multiple store that runs into the region is undone: base register,
+     * and the address of the first refused word. */
+    cpu.reg[1] = 0x20000FF8;
+    mpu_run(&cpu, 0xC13D, 0xBF00, 1);                    /* STMIA r1!, {r0, r2-r5} */
+    assert_eq("STM into the region: MemManage", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... first refused address", 0x20001000, cpu.bfar);
+    assert_eq("... base unchanged", 0x20000FF8, cpu.reg[1]);
+    /* An unaligned store across the edge. */
+    cpu.reg[1] = 0x20000FFE;
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("unaligned STR across the edge", 0x20001000, cpu.bfar);
+
+    /* PUSH below the stack: the frame then goes to the refused stack, which
+     * is not checked yet. */
+    write_thumb16(&cpu, CODE_BASE, 0xB530);              /* PUSH {r4, r5, lr} */
+    cpu.reg[ARM_PC] = CODE_BASE;
+    cpu.xpsr = 1u << 24;
+    nvic.active_exception = 0;
+    cpu.cfsr = 0;
+    cpu.reg[ARM_SP] = cpu.msp = 0x20001104;
+    arm_step(&cpu, 1);
+    assert_eq("PUSH into the region: MemManage", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... CFSR", 0x82, cpu.cfsr);
+
+    /* MemManage not enabled: HardFault, which runs without the MPU. */
+    nvic.shcsr &= ~ARM_SHCSR_MEMFAULTENA;
+    write_thumb16(&cpu, PRIV_HF, 0x6008);                /* STR r0, [r1] */
+    cpu.reg[0] = 0x77;
+    cpu.reg[1] = 0x20001000;
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("MemManage not enabled: HardFault", PRIV_HF, cpu.reg[ARM_PC]);
+    assert_eq("... FORCED", 1u << 30, cpu.hfsr);
+    assert_true("the MPU is off in HardFault", !cpu.mpu_on);
+    arm_step(&cpu, 1);
+    assert_eq("... so its store works", 0x77, arm_read32(&cpu, 0x20001000));
+    nvic.shcsr |= ARM_SHCSR_MEMFAULTENA;
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 7);         /* HFNMIENA */
+    assert_true("HFNMIENA keeps it on", cpu.mpu_on);
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+
+    /* FAULTMASK turns it off, from the next instruction. */
+    cpu.reg[0] = 0x99;
+    mpu_run(&cpu, 0xB671, 0x6008, 2);                    /* CPSID f; STR r0, [r1] */
+    assert_eq("the MPU is off under FAULTMASK", 0x99, arm_read32(&cpu, 0x20001000));
+    mpu_run(&cpu, 0xB661, 0x6008, 2);                    /* CPSIE f; STR r0, [r1] */
+    assert_eq("... and on again after it", MPU_MM, cpu.reg[ARM_PC]);
+    cpu.reg[2] = 1;
+    write_thumb16(&cpu, CODE_BASE + 4, 0x6008);
+    mpu_run(&cpu, 0xF382, 0x8813, 2);                    /* MSR FAULTMASK, r2; STR */
+    assert_eq("... set by MSR", CODE_BASE + 6, cpu.reg[ARM_PC]);
+    cpu.reg[2] = 0;
+    mpu_run(&cpu, 0xF382, 0x8813, 2);
+    assert_eq("... cleared by MSR", MPU_MM, cpu.reg[ARM_PC]);
+
+    /* A register change takes effect in the same arm_step() call. */
+    cpu.reg[3] = MPU_REG(ARM_MPU_RASR);
+    cpu.reg[4] = 0;
+    mpu_run(&cpu, 0x601C, 0x6008, 2);                    /* STR r4, [r3]; STR r0, [r1] */
+    assert_eq("region turned off, then the store", CODE_BASE + 4, cpu.reg[ARM_PC]);
+    cpu.reg[4] = RASR(8, 6, 0);
+    mpu_run(&cpu, 0x601C, 0x6008, 2);
+    assert_eq("region turned on, then the store", MPU_MM, cpu.reg[ARM_PC]);
+
+    /* The same for a load whose neighbour was just permitted. */
+    mpu_region(&cpu, 0, 0x20001000, 0);
+    write_thumb16(&cpu, CODE_BASE + 4, 0x6808);
+    cpu.reg[4] = RASR(8, 0, 0);
+    mpu_run(&cpu, 0x6808, 0x601C, 3);                    /* LDR; STR r4, [r3]; LDR */
+    assert_eq("load, region turned on, load", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... stacked PC = the second load", CODE_BASE + 4,
+              arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+
+    /* Off in NMI as well. */
+    write_thumb16(&cpu, PRIV_IRQ, 0x6808);
+    cpu.reg[ARM_SP] = cpu.msp = PRIV_SP;
+    cpu.xpsr = 1u << 24;
+    nvic.active_exception = EXC_NMI;
+    arm_exception_entry(&cpu, EXC_NMI);
+    arm_step(&cpu, 1);
+    assert_eq("the MPU is off in NMI", PRIV_IRQ + 2, cpu.reg[ARM_PC]);
+
+    /* Unprivileged: no default map, and its own permissions. */
+    mpu_region(&cpu, 1, 0x20002000, RASR(8, 1, 0));      /* privileged only */
+    mpu_region(&cpu, 2, ARM_FLASH_BASE, RASR(16, 6, 0));
+    cpu.reg[1] = 0x20002000;
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("privileged store", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    cpu.control_ns = 1;
+    mpu_run(&cpu, 0x6808, 0xBF00, 1);
+    assert_eq("unprivileged load refused", MPU_MM, cpu.reg[ARM_PC]);
+    cpu.reg[1] = 0x20003000;
+    mpu_run(&cpu, 0x6808, 0xBF00, 1);
+    assert_eq("unprivileged load without a region", MPU_MM, cpu.reg[ARM_PC]);
+    cpu.reg[1] = 0xE000ED00;
+    mpu_run(&cpu, 0x6808, 0xBF00, 1);
+    assert_eq("the system registers stay a BusFault", PRIV_BF, cpu.reg[ARM_PC]);
+    cpu.control_ns = 0;
+
+    /* From outside the core nothing is checked. */
+    cpu.cfsr = 0;
+    arm_write32(&cpu, 0x20001000, 5);
+    assert_eq("write from outside", 5, arm_read32(&cpu, 0x20001000));
+    arm_cpu_destroy(&cpu);
+}
+
+static void test_mpu_fetch(void) {
+    if (verbose) printf("--- MPU instruction fetch ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    mpu_setup(&cpu, &nvic, 5);
+    for (uint32_t a = 0x20000FF0; a < 0x20001010; a += 2) arm_write16(&cpu, a, 0xBF00);
+    cpu.reg[2] = 0x20001001;
+    mpu_run(&cpu, 0x4710, 0xBF00, 2);                    /* BX r2 */
+    assert_eq("RAM can be executed by default", 0x20001002, cpu.reg[ARM_PC]);
+
+    mpu_region(&cpu, 0, 0x20001000, RASR(12, 3, 1));     /* no execution */
+    cpu.reg[ARM_LR] = 0xAAAA;
+    mpu_run(&cpu, 0x4790, 0xBF00, 2);                    /* BLX r2 */
+    assert_eq("no-execute region: MemManage", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... CFSR = IACCVIOL only", 1, cpu.cfsr);
+    assert_eq("... stacked PC = the target", 0x20001000, arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+    assert_eq("... stacked LR = the caller", (CODE_BASE + 2) | 1,
+              arm_read32(&cpu, cpu.reg[ARM_SP] + 20));
+    cpu.reg[0] = 9;
+    cpu.reg[1] = 0x20001800;
+    mpu_run(&cpu, 0x6008, 0xBF00, 1);
+    assert_eq("... data still allowed", 9, arm_read32(&cpu, 0x20001800));
+
+    /* Straight-line code that runs into the region. */
+    cpu.reg[2] = 0x20000FFD;
+    mpu_run(&cpu, 0x4710, 0xBF00, 3);
+    assert_eq("the last halfword before it runs", 0x20001000, cpu.reg[ARM_PC]);
+    mpu_run(&cpu, 0x4710, 0xBF00, 4);
+    assert_eq("... the next one does not", MPU_MM, cpu.reg[ARM_PC]);
+    arm_write16(&cpu, 0x20000FFE, 0xF3BF);               /* first half of an ISB */
+    arm_write16(&cpu, 0x20001000, 0x8F6F);
+    mpu_run(&cpu, 0x4710, 0xBF00, 3);
+    assert_eq("an instruction across the edge", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... stacked PC = its start", 0x20000FFE,
+              arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+
+    /* The peripherals are never executable in the default map. */
+    cpu.reg[2] = 0x40001001;
+    mpu_run(&cpu, 0x4710, 0xBF00, 2);
+    assert_eq("peripheral area", MPU_MM, cpu.reg[ARM_PC]);
+
+    /* Code in the region itself turns execution off: the next fetch. */
+    mpu_region(&cpu, 0, 0x20001000, RASR(12, 3, 0));
+    arm_write16(&cpu, 0x20001000, 0x601C);               /* STR r4, [r3] */
+    cpu.reg[2] = 0x20001001;
+    cpu.reg[3] = MPU_REG(ARM_MPU_RASR);
+    cpu.reg[4] = RASR(12, 3, 1);
+    mpu_run(&cpu, 0x4710, 0xBF00, 3);
+    assert_eq("execution turned off by the code itself", MPU_MM, cpu.reg[ARM_PC]);
+
+    /* Privileged code may run it, unprivileged code may not, within one call
+     * and with the window filled by the first. */
+    mpu_region(&cpu, 0, 0x20001000, RASR(12, 1, 0));
+    write_thumb32(&cpu, CODE_BASE, 0xF380, 0x8814);
+    arm_write16(&cpu, 0x20001000, 0xF380);               /* MSR CONTROL, r0 */
+    arm_write16(&cpu, 0x20001002, 0x8814);
+    cpu.reg[0] = 1;
+    mpu_run(&cpu, 0x4710, 0xBF00, 3);
+    assert_eq("privilege dropped in privileged code", MPU_MM, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+
+    /* The MPU turned on in a loop that has been compiled. */
+    mpu_setup(&cpu, &nvic, 0);
+    mpu_region(&cpu, 0, 0x20001000, RASR(8, 6, 0));
+    write_thumb16(&cpu, CODE_BASE, 0x3001);              /* ADDS r0, #1 */
+    write_thumb16(&cpu, CODE_BASE + 2, 0x6008);          /* STR r0, [r1] */
+    write_thumb16(&cpu, CODE_BASE + 4, 0xE7FC);          /* B CODE_BASE */
+    cpu.reg[0] = 0;
+    cpu.reg[1] = 0x20001000;
+    for (int i = 0; i < 200; i++) arm_step(&cpu, 3);
+    assert_eq("loop before the MPU is on", 200, arm_read32(&cpu, 0x20001000));
+    arm_write32(&cpu, MPU_REG(ARM_MPU_CTRL), 5);
+    arm_step(&cpu, 3);
+    assert_eq("loop with the MPU on", MPU_MM, cpu.cfsr ? MPU_MM : 0);
+    assert_eq("... nothing written", 200, arm_read32(&cpu, 0x20001000));
+    arm_cpu_destroy(&cpu);
+}
+
+/* The ROM routines of the CC2538 run natively; the MPU applies to them. */
+static void test_mpu_rom(void) {
+    if (verbose) printf("--- MPU and the native ROM routines ---\n");
+    static const struct { const char *name; uint32_t slot, r0, r1, r2, addr; } t[] = {
+        { "ROM memset",  6, 0x20000FF0, 0xAB, 0x40, 0x20001000 },
+        { "ROM memcpy",  7, 0x20000FF0, 0x20003000, 0x40, 0x20001000 },
+        { "ROM memcpy, source", 7, 0x20003000, 0x20001FF0, 0x40, 0x20002000 },
+        { "ROM memcmp",  8, 0x20003000, 0x20001FF0, 0x40, 0x20002000 },
+        { "ROM memmove", 9, 0x20000FF0, 0x20003000, 0x40, 0x20001000 },
+        { "ROM memmove, down", 9, 0x200010F0, 0x20000800, 0x40, 0x200010FF },
+    };
+    for (int i = 0; i < 6; i++) {
+        arm_platform_t plat;
+        arm_platform_init(&plat, arm_platform_find("cc2538dk"));
+        arm_cpu_t *cpu = &plat.cpu;
+        arm_nvic_t *nvic = (arm_nvic_t *)cpu->nvic;
+        assert_eq("the CC2538 has 8 regions", 8, cpu->mpu_regions);
+        write_flash32(cpu, ARM_FLASH_BASE + EXC_MEMMANAGE * 4, MPU_MM | 1);
+        cpu->vtor = ARM_FLASH_BASE;
+        nvic->shcsr |= ARM_SHCSR_MEMFAULTENA;
+        for (uint32_t k = 0; k < 0x100; k += 4) arm_write32(cpu, 0x20001000 + k, 0);
+        mpu_region(cpu, 0, 0x20001000, RASR(8, 6, 1));   /* read-only */
+        mpu_region(cpu, 1, 0x20002000, RASR(8, 0, 1));   /* no access */
+        arm_write32(cpu, MPU_REG(ARM_MPU_CTRL), 5);
+        uint32_t rom = 0x48 + 4 * t[i].slot;
+        cpu->reg[0] = t[i].r0;
+        cpu->reg[1] = t[i].r1;
+        cpu->reg[2] = t[i].r2;
+        cpu->reg[ARM_LR] = CODE_BASE | 1;
+        cpu->reg[ARM_SP] = cpu->msp = PRIV_SP;
+        cpu->reg[ARM_PC] = rom;
+        cpu->xpsr = 1u << 24;
+        arm_step(cpu, 1);
+        assert_eq(t[i].name, MPU_MM, cpu->reg[ARM_PC]);
+        assert_eq("... address", t[i].addr, cpu->bfar);
+        assert_eq("... stacked PC", rom, arm_read32(cpu, cpu->reg[ARM_SP] + 24));
+        assert_eq("... stacked LR = the caller", CODE_BASE | 1,
+                  arm_read32(cpu, cpu->reg[ARM_SP] + 20));
+        assert_eq("... r0 unchanged", t[i].r0, cpu->reg[0]);
+        assert_eq("... nothing written", 0, arm_read32(cpu, 0x20001000));
+        arm_platform_destroy(&plat);
+    }
+}
+
 int run_arm_correctness_tests(int v) {
     printf("=== ARM Cortex-M3/M4 Correctness Tests ===\n\n");
     passed = 0;
@@ -4488,6 +4891,11 @@ int run_arm_correctness_tests(int v) {
     test_svc();
     test_exception_masks();
     test_unprivileged();
+    test_mpu_registers();
+    test_mpu_rules();
+    test_mpu_data();
+    test_mpu_fetch();
+    test_mpu_rom();
     test_ldmdb();
     test_bit_field_ops();
     test_ldaex_stlex();

@@ -13,8 +13,15 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
 - ARM: unprivileged code. `CONTROL.nPRIV` is kept on every core. While it is
   set, Thread mode cannot change the exception masks, the stack pointers or
   `CONTROL`, and an access to the system registers gives a precise BusFault.
-  These are the first steps towards an MPU
-  ([`docs/design/mpu-plan.md`](docs/design/mpu-plan.md)).
+- ARM: the memory protection unit (MPU) of the CC2538, nRF52840 and CC13x2,
+  with 8 regions. A refused data access or instruction fetch gives a precise
+  MemManage fault. The ARMv8-M MPU of the nRF54L15, and faults while the frame
+  of an exception is written, are not there yet
+  ([`docs/design/mpu-plan.md`](docs/design/mpu-plan.md)). Firmware that found
+  no MPU before now sets it up: the timing of Zephyr images for these chips
+  changes slightly, and since code runs in the interpreter while the MPU is
+  on, Zephyr firmware that computes all the time runs about five times slower.
+  `CSIM_ARM_MPU=0` gives a core without MPU, as before.
 
 ### Fixed
 - ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An

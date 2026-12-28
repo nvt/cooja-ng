@@ -12,6 +12,7 @@ const arm_config_t cc2538_config = {
     .sram_base       = 0x20000000,
     .default_cpu_freq = 32000000,   /* 32 MHz system clock */
     .num_irqs        = 179,
+    .mpu_regions     = 8,
 };
 
 /* Nordic nRF52840.
@@ -100,6 +101,7 @@ const arm_config_t cc13x2_config = {
     .sram_base        = 0x20000000,
     .default_cpu_freq = 48000000,
     .num_irqs         = 38,
+    .mpu_regions      = 8,
     .vtor_default     = 0,           /* vector table at flash base */
     .cpuid            = 0x410FC241,  /* Cortex-M4 r0p1 */
 };
@@ -117,6 +119,7 @@ const arm_config_t cc13x2x7_config = {
     .sram_base        = 0x20000000,
     .default_cpu_freq = 48000000,
     .num_irqs         = 38,
+    .mpu_regions      = 8,
     .vtor_default     = 0,
     .cpuid            = 0x410FC241,  /* Cortex-M4 r0p1 */
 };
@@ -130,6 +133,7 @@ const arm_config_t nrf52840_config = {
     .sram_base       = 0x20000000,
     .default_cpu_freq = 64000000,   /* 64 MHz HFCLK */
     .num_irqs        = 48,
+    .mpu_regions     = 8,
     /* VTOR is board-specific (DK = 0x0, Dongle = 0x1000 because of
      * the Open Bootloader). Set per-platform via
      * `arm_platform_config_t::vtor_override`. */

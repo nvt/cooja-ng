@@ -2,6 +2,7 @@
  * ARM Cortex-M3 Nested Vectored Interrupt Controller
  */
 #include "arm_nvic.h"
+#include "arm_mpu.h"
 #include "arm_trustzone.h"
 #include <string.h>
 #include <stdio.h>
@@ -99,6 +100,9 @@ static int nvic_read(void *user_data, uint32_t addr) {
         return (int)val;
     }
 
+    if (offset >= ARM_MPU_FIRST && offset <= ARM_MPU_LAST)
+        return (int)arm_mpu_reg_read(nvic->cpu, offset);
+
     /* System Control Block */
     switch (offset) {
         case SCB_CPUID: return (int)nvic->cpuid;
@@ -150,7 +154,8 @@ static int nvic_read(void *user_data, uint32_t addr) {
          * UFSR and MMFAR are banked between the security states; BFSR,
          * HFSR and BFAR are not, and are RAZ/WI from Non-secure while
          * AIRCR.BFHFNMINS is clear (BusFault and HardFault are then Secure
-         * exceptions). The model raises neither MemManage nor UsageFault,
+         * exceptions). The model raises neither MemManage nor UsageFault on
+         * a core with the security extension,
          * so the Non-secure MMFSR/UFSR banks read as zero; MMFAR_NS is
          * stored so firmware reads back what it wrote. In the Secure view
          * MMFAR and BFAR are one physical register, as on the board. */
@@ -254,6 +259,11 @@ static void nvic_write(void *user_data, uint32_t addr, uint32_t value) {
             nvic->ipr[irq] = (value >> (8 * b)) & 0xFF;
         }
         nvic->scan_valid = false;
+        return;
+    }
+
+    if (offset >= ARM_MPU_FIRST && offset <= ARM_MPU_LAST) {
+        arm_mpu_reg_write(nvic->cpu, offset, value, nvic->cpu->io_width);
         return;
     }
 

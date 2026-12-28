@@ -107,6 +107,7 @@ typedef struct arm_config arm_config_t;
 enum {
     ARM_INSN_FAULT_NONE = 0,
     ARM_INSN_FAULT_BUS,     /* refused data access: undone, BusFault */
+    ARM_INSN_FAULT_MEM,     /* refused by the MPU: undone, MemManage */
     ARM_INSN_FAULT_SVC,     /* SVC: taken after the instruction */
 };
 
@@ -126,12 +127,14 @@ typedef struct arm_cpu {
     uint8_t   it_state;
 
     /* Can this core's own data accesses be refused because of the state it
-     * is in: Non-secure (the attribution unit), or unprivileged (the system
-     * registers)? One flag for all of them, so that the mem_* helpers test
+     * is in: Non-secure (the attribution unit), unprivileged (the system
+     * registers), or with the MPU on? One flag for all of them, so that the mem_* helpers test
      * one field. Derived: arm_update_access_checks() sets it wherever the
      * state changes. While it is set no compiled block runs, since the
      * JIT's inline SRAM path has no check. */
     bool      access_checked;
+    bool      mpu_on;             /* the MPU applies now (arm_mpu_applies) */
+    bool      mpu_privileged;     /* ... to this privilege */
 
     /* PRIMASK, FAULTMASK, BASEPRI */
     uint32_t  primask;
@@ -275,16 +278,26 @@ typedef struct arm_cpu {
      * word store of the same value to an aligned address look alike; the
      * CC13x2 ADI's 8-bit registers need to tell them apart. */
     uint8_t   io_width;
-    /* Non-secure fetch cache: [fetch_ok_base, fetch_ok_base + fetch_ok_len)
+    /* Fetch cache of a core with access_checked set: [fetch_ok_base, fetch_ok_base + fetch_ok_len)
      * is the window around the last verified PC over which attribution
      * cannot change (its 4 KB page clamped to the SAU region boundaries),
-     * so a fetch inside it needs no attribution lookup. Meaningful only
-     * while running Non-secure; emptied (len = 0) at reset and on every
-     * Secure <-> Non-secure switch. SAU writes need no invalidation of
+     * and over which the MPU permits it, so a fetch inside it needs no
+     * lookup. Emptied (len = 0) at reset, on every Secure <-> Non-secure
+     * switch, and when the MPU or the privilege changes. SAU writes need no invalidation of
      * their own: the SAU is writable only from Secure, and the switch back
      * to Non-secure empties the window. */
     uint32_t  fetch_ok_base;
     uint32_t  fetch_ok_len;
+
+    /* The memory protection unit (arm_mpu.c). mpu_window caches where reads
+     * [0] and writes [1] are permitted, for unprivileged [0] and privileged
+     * [1] code; the fetch window above is its counterpart for instructions.
+     * arm_drop_access_windows() empties them when a register changes. */
+#define ARM_MPU_MAX_REGIONS 16
+    uint8_t   mpu_regions;           /* 0 = no MPU */
+    uint32_t  mpu_ctrl, mpu_rnr;
+    uint32_t  mpu_rbar[ARM_MPU_MAX_REGIONS], mpu_rasr[ARM_MPU_MAX_REGIONS];
+    struct { uint32_t base, len; } mpu_window[2][2];
     /* BusFault state (SCB CFSR/HFSR/BFAR). Raised when the bus-side
      * permission check refuses a transaction: on the nRF54L15 a Non-secure
      * access to a Secure peripheral terminates with a precise BusFault
@@ -305,7 +318,7 @@ typedef struct arm_cpu {
     uint32_t  hfsr;
     uint32_t  bfar;
     uint32_t  mmfar_ns;              /* MMFAR is banked; the Secure bank is bfar */
-    uint32_t  bus_fault_addr;        /* address of the refused transaction */
+    uint32_t  fault_addr;            /* address of the refused transaction */
     uint8_t   insn_fault;            /* ARM_INSN_FAULT_*: taken at the end of the instruction */
     bool      insn_snap_valid;       /* insn_snap holds this instruction's start state */
     /* Pre-instruction register state, so a precise BusFault or an AUVIOL
@@ -598,10 +611,12 @@ void arm_vfp_store(arm_cpu_t *cpu, int sd, uint32_t addr, int n, bool fpscr);
  * does not cover (the FP registers) while it is. */
 uint32_t arm_insn_read32(arm_cpu_t *cpu, uint32_t addr);
 void     arm_insn_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val);
-/* Recompute access_checked. Call after any change of the
- * security state, CONTROL.nPRIV or the mode (Thread/Handler). arm_step()
- * calls it as well, for state set from outside. */
+/* Recompute access_checked and the MPU's state. Call after any change of the
+ * security state, CONTROL.nPRIV, the mode (Thread/Handler), FAULTMASK or
+ * the MPU. arm_step() calls it as well, for state set from outside. */
 void arm_update_access_checks(arm_cpu_t *cpu);
+/* Forget where accesses are permitted: an MPU register has changed. */
+void arm_drop_access_windows(arm_cpu_t *cpu);
 /* Handler mode is always privileged; Thread mode unless CONTROL.nPRIV. */
 bool arm_cpu_is_privileged(const arm_cpu_t *cpu);
 static inline bool arm_insn_refused(const arm_cpu_t *cpu) {

@@ -7,6 +7,7 @@
 #include "arm_nvic.h"
 #include "arm_trustzone.h"
 #include "arm_jit.h"
+#include "arm_mpu.h"
 
 /* Defined below, next to the JIT dispatcher; declared here because
  * arm_cpu_destroy/arm_cpu_reset appear earlier in the file. */
@@ -189,9 +190,10 @@ static inline arm_io_region_t *io_lookup(arm_cpu_t *cpu, uint32_t *addr,
             !cpu->io_access_check(cpu->io_access_user, a, is_write)) {
             cpu->io_blocked = true;
             arm_insn_snapshot(cpu);
-            if (cpu->insn_fault != ARM_INSN_FAULT_BUS)
-                cpu->bus_fault_addr = a;
-            cpu->insn_fault = ARM_INSN_FAULT_BUS;
+            if (cpu->insn_fault == ARM_INSN_FAULT_NONE) {
+                cpu->fault_addr = a;
+                cpu->insn_fault = ARM_INSN_FAULT_BUS;
+            }
             return NULL;
         }
         if (ns) { a |= 0x10000000u; *addr = a; }
@@ -396,8 +398,19 @@ bool __attribute__((noinline)) arm_cpu_is_privileged(const arm_cpu_t *cpu) {
 }
 
 void __attribute__((noinline)) arm_update_access_checks(arm_cpu_t *cpu) {
-    cpu->access_checked = (cpu->tz_enabled && !cpu->secure) ||
-                          !arm_cpu_is_privileged(cpu);
+    bool privileged = arm_cpu_is_privileged(cpu);
+    bool mpu_on = arm_mpu_applies(cpu);
+    if (privileged != cpu->mpu_privileged || mpu_on != cpu->mpu_on) {
+        cpu->mpu_privileged = privileged;
+        cpu->mpu_on = mpu_on;
+        cpu->fetch_ok_len = 0;
+    }
+    cpu->access_checked = (cpu->tz_enabled && !cpu->secure) || !privileged || mpu_on;
+}
+
+void arm_drop_access_windows(arm_cpu_t *cpu) {
+    cpu->fetch_ok_len = 0;
+    memset(cpu->mpu_window, 0, sizeof(cpu->mpu_window));
 }
 
 /* The system registers (Private Peripheral Bus) are for privileged code: an
@@ -416,20 +429,40 @@ static bool arm_ppb_refuses(const arm_cpu_t *cpu, uint32_t addr) {
 /* Out of line: arm_access_blocks is inlined into the six mem_* helpers at
  * hundreds of sites. */
 static bool __attribute__((noinline)) arm_access_blocks_slow(arm_cpu_t *cpu,
-                                                             uint32_t addr) {
+                                                             uint32_t addr,
+                                                             bool write) {
     if (cpu->tz_enabled && !cpu->secure && !arm_mem_access_permitted(cpu, addr)) {
         arm_insn_snapshot(cpu);
         arm_record_secure_fault(cpu, addr);
         return true;
     }
-    if (arm_ppb_refuses(cpu, addr)) {
-        arm_insn_snapshot(cpu);
-        if (cpu->insn_fault != ARM_INSN_FAULT_BUS)
-            cpu->bus_fault_addr = addr;
-        cpu->insn_fault = ARM_INSN_FAULT_BUS;
-        return true;
+    int fault = ARM_INSN_FAULT_NONE;
+    if (cpu->mpu_on) {
+        /* An access never crosses the edge of a region or a subregion:
+         * those are multiples of 32 bytes, and the helpers split an
+         * unaligned access into bytes. */
+        uint32_t base = cpu->mpu_window[cpu->mpu_privileged][write].base;
+        uint32_t len = cpu->mpu_window[cpu->mpu_privileged][write].len;
+        if (addr - base >= len) {
+            arm_mpu_window_t w;
+            if (arm_mpu_permits(cpu, addr, write ? ARM_MPU_WRITE : ARM_MPU_READ,
+                                cpu->mpu_privileged, &w)) {
+                cpu->mpu_window[cpu->mpu_privileged][write].base = w.base;
+                cpu->mpu_window[cpu->mpu_privileged][write].len = w.len;
+            } else {
+                fault = ARM_INSN_FAULT_MEM;
+            }
+        }
     }
-    return false;
+    if (fault == ARM_INSN_FAULT_NONE && arm_ppb_refuses(cpu, addr))
+        fault = ARM_INSN_FAULT_BUS;
+    if (fault == ARM_INSN_FAULT_NONE) return false;
+    arm_insn_snapshot(cpu);
+    if (cpu->insn_fault == ARM_INSN_FAULT_NONE) {   /* the first refused beat */
+        cpu->fault_addr = addr;
+        cpu->insn_fault = (uint8_t)fault;
+    }
+    return true;
 }
 
 /* The gate for the core's own data accesses. The common case, a core whose
@@ -437,15 +470,15 @@ static bool __attribute__((noinline)) arm_access_blocks_slow(arm_cpu_t *cpu,
  * records its fault and returns true; the caller then suppresses the access
  * (a read yields 0, a write is dropped), and the fault is taken at the end
  * of the instruction. */
-static inline bool arm_access_blocks(arm_cpu_t *cpu, uint32_t addr) {
+static inline bool arm_access_blocks(arm_cpu_t *cpu, uint32_t addr, bool write) {
     if (__builtin_expect(!cpu->access_checked, 1))
         return false;
-    return arm_access_blocks_slow(cpu, addr);
+    return arm_access_blocks_slow(cpu, addr, write);
 }
 
 static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
     addr &= ~3u;
-    if (arm_access_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr, false)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         return (uint32_t)cpu->sram[off] | ((uint32_t)cpu->sram[off+1]<<8) |
@@ -461,7 +494,7 @@ static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
 
 static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
     addr &= ~1u;
-    if (arm_access_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr, false)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         return cpu->sram[off] | (cpu->sram[off+1]<<8);
@@ -474,7 +507,7 @@ static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
 }
 
 static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
-    if (arm_access_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr, false)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1))
         return cpu->sram[addr - cpu->sram_base];
     if (addr >= cpu->flash_base && addr < cpu->flash_end)
@@ -484,7 +517,7 @@ static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
 
 static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
     addr &= ~3u;
-    if (arm_access_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr, true)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         cpu->sram[off]   = val & 0xFF;
@@ -498,7 +531,7 @@ static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
 
 static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
     addr &= ~1u;
-    if (arm_access_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr, true)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         cpu->sram[off]   = val & 0xFF;
@@ -509,7 +542,7 @@ static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
 }
 
 static inline void mem_write8(arm_cpu_t *cpu, uint32_t addr, uint8_t val) {
-    if (arm_access_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr, true)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         cpu->sram[addr - cpu->sram_base] = val;
         return;
@@ -735,6 +768,12 @@ void arm_cpu_init(arm_cpu_t *cpu, const arm_config_t *config) {
     cpu->rom_size     = config->rom_size;
     cpu->vtor_default = config->vtor_default;
     cpu->tz_enabled   = config->has_trustzone;  /* ARMv8-M security extension */
+    {
+        /* CSIM_ARM_MPU=0: a core without MPU, to see whether it is what
+         * makes a firmware behave differently. */
+        const char *e = getenv("CSIM_ARM_MPU");
+        cpu->mpu_regions = e && atoi(e) == 0 ? 0 : config->mpu_regions;
+    }
     cpu->io_ns_alias  = config->periph_ns_alias;
     cpu->cpuid        = config->cpuid;
 
@@ -999,7 +1038,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->secure_fault_pending = false;
     cpu->secure_fault_undo = false;
     cpu->cfsr = cpu->hfsr = cpu->bfar = cpu->mmfar_ns = 0;
-    cpu->bus_fault_addr = 0;
+    cpu->fault_addr = 0;
     cpu->insn_fault = ARM_INSN_FAULT_NONE;
     cpu->insn_snap_valid = false;
     cpu->exc_crossed_domain = false;
@@ -1011,6 +1050,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->tz_sg_count = 0;
     cpu->tz_bxns_count = 0;
     cpu->tz_secexc_count = 0;
+    arm_mpu_reset(cpu);
     arm_update_access_checks(cpu);
 }
 
@@ -1885,14 +1925,15 @@ static int handle_fw_trap(arm_cpu_t *cpu) {
             quot = num / den;
             rem = num % den;
         }
+        /* Write remainder via pointer (5th arg on stack), before any
+         * register changes: a refused access undoes the call. */
+        uint32_t rem_p = mem_read32(cpu, cpu->reg[ARM_SP]);
+        if (rem_p) {
+            mem_write32(cpu, rem_p, (uint32_t)(rem & 0xFFFFFFFFu));
+            mem_write32(cpu, rem_p + 4, (uint32_t)(rem >> 32));
+        }
         cpu->reg[0] = (uint32_t)(quot & 0xFFFFFFFFu);
         cpu->reg[1] = (uint32_t)(quot >> 32);
-        /* Write remainder via pointer (5th arg on stack) */
-        uint32_t rem_p = arm_read32(cpu, cpu->reg[ARM_SP]);
-        if (rem_p) {
-            arm_write32(cpu, rem_p, (uint32_t)(rem & 0xFFFFFFFFu));
-            arm_write32(cpu, rem_p + 4, (uint32_t)(rem >> 32));
-        }
         cpu->reg[ARM_PC] = cpu->reg[ARM_LR] & ~1u;
         cpu->cycles += 20;
         return 1;
@@ -1920,14 +1961,16 @@ static int handle_fw_trap(arm_cpu_t *cpu) {
     return 0;
 }
 
+/* The loops stop at the first refused byte, like the code they stand for;
+ * arm_take_trap_fault() then undoes the call and takes the fault. */
 static int handle_rom_trap(arm_cpu_t *cpu) {
     uint32_t pc = cpu->reg[ARM_PC];
 
     if (pc == cpu->rom_util_memcpy || pc == cpu->rom_util_memcpy + 1) {
         /* memcpy(dst, src, len) - R0=dst, R1=src, R2=len */
         uint32_t dst = cpu->reg[0], src = cpu->reg[1], len = cpu->reg[2];
-        for (uint32_t i = 0; i < len; i++)
-            arm_write8(cpu, dst + i, arm_read8(cpu, src + i));
+        for (uint32_t i = 0; i < len && !arm_insn_refused(cpu); i++)
+            mem_write8(cpu, dst + i, mem_read8(cpu, src + i));
         /* Return value in R0 = dst (already there) */
         cpu->reg[ARM_PC] = cpu->reg[ARM_LR] & ~1u;
         cpu->cycles += len + 3;
@@ -1936,8 +1979,8 @@ static int handle_rom_trap(arm_cpu_t *cpu) {
     if (pc == cpu->rom_util_memset || pc == cpu->rom_util_memset + 1) {
         /* memset(dst, val, len) - R0=dst, R1=val, R2=len */
         uint32_t dst = cpu->reg[0], val = cpu->reg[1] & 0xFF, len = cpu->reg[2];
-        for (uint32_t i = 0; i < len; i++)
-            arm_write8(cpu, dst + i, (uint8_t)val);
+        for (uint32_t i = 0; i < len && !arm_insn_refused(cpu); i++)
+            mem_write8(cpu, dst + i, (uint8_t)val);
         cpu->reg[ARM_PC] = cpu->reg[ARM_LR] & ~1u;
         cpu->cycles += len + 3;
         return 1;
@@ -1947,11 +1990,11 @@ static int handle_rom_trap(arm_cpu_t *cpu) {
         /* memmove(dst, src, len) - R0=dst, R1=src, R2=len; overlap-safe */
         uint32_t dst = cpu->reg[0], src = cpu->reg[1], len = cpu->reg[2];
         if (dst <= src)
-            for (uint32_t i = 0; i < len; i++)
-                arm_write8(cpu, dst + i, arm_read8(cpu, src + i));
+            for (uint32_t i = 0; i < len && !arm_insn_refused(cpu); i++)
+                mem_write8(cpu, dst + i, mem_read8(cpu, src + i));
         else
-            for (uint32_t i = len; i-- > 0; )
-                arm_write8(cpu, dst + i, arm_read8(cpu, src + i));
+            for (uint32_t i = len; i-- > 0 && !arm_insn_refused(cpu); )
+                mem_write8(cpu, dst + i, mem_read8(cpu, src + i));
         cpu->reg[ARM_PC] = cpu->reg[ARM_LR] & ~1u;
         cpu->cycles += len + 3;
         return 1;
@@ -1960,8 +2003,8 @@ static int handle_rom_trap(arm_cpu_t *cpu) {
         /* memcmp(s1, s2, len) - R0=s1, R1=s2, R2=len */
         uint32_t s1 = cpu->reg[0], s2 = cpu->reg[1], len = cpu->reg[2];
         int result = 0;
-        for (uint32_t i = 0; i < len; i++) {
-            int a = arm_read8(cpu, s1 + i), b = arm_read8(cpu, s2 + i);
+        for (uint32_t i = 0; i < len && !arm_insn_refused(cpu); i++) {
+            int a = mem_read8(cpu, s1 + i), b = mem_read8(cpu, s2 + i);
             if (a != b) { result = a - b; break; }
         }
         cpu->reg[0] = (uint32_t)result;
@@ -2058,6 +2101,7 @@ static void __attribute__((noinline, cold)) arm_set_faultmask(arm_cpu_t *cpu) {
     arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
     if (!nv || arm_nvic_execution_priority(nv) > -1)
         cpu->faultmask = 1;
+    arm_update_access_checks(cpu);
 }
 
 /* Enter a fault or SVCall, or HardFault (HFSR.FORCED) in its place: while the
@@ -2082,7 +2126,7 @@ static void arm_take_fault(arm_cpu_t *cpu, int exc, uint32_t enable) {
 
 /* Take the fault recorded by the instruction that just ended.
  *
- * A refused access is a precise BusFault. The instruction is undone:
+ * A refused access is a precise BusFault, or MemManage if the MPU refused it. The instruction is undone:
  * registers, flags and ITSTATE return to what they were before it, so the
  * frame names the faulting instruction and a refused load leaves its
  * destination untouched (measured on an nRF54L15). A handler that returns
@@ -2105,9 +2149,97 @@ static void __attribute__((noinline, cold)) arm_take_insn_fault(arm_cpu_t *cpu) 
         return;
     }
     arm_insn_undo(cpu);
+    if (fault == ARM_INSN_FAULT_MEM) {
+        cpu->cfsr |= ARM_CFSR_DACCVIOL | ARM_CFSR_MMARVALID;
+        cpu->bfar = cpu->fault_addr;     /* MMFAR is the same register */
+        arm_take_fault(cpu, EXC_MEMMANAGE, ARM_SHCSR_MEMFAULTENA);
+        return;
+    }
     cpu->cfsr |= ARM_CFSR_PRECISERR | ARM_CFSR_BFARVALID;
-    cpu->bfar = cpu->bus_fault_addr;
+    cpu->bfar = cpu->fault_addr;
     arm_take_fault(cpu, EXC_BUSFAULT, ARM_SHCSR_BUSFAULTENA);
+}
+
+/* A routine that runs natively (handle_fw_trap, handle_rom_trap) had an
+ * access refused. It is undone as one instruction, so the frame names its
+ * first instruction, and LR its caller. */
+static void __attribute__((noinline, cold)) arm_take_trap_fault(arm_cpu_t *cpu) {
+    if (cpu->secure_fault_pending) {
+        cpu->secure_fault_pending = cpu->secure_fault_undo = false;
+        cpu->insn_fault = ARM_INSN_FAULT_NONE;
+        arm_insn_undo(cpu);
+        arm_exception_entry(cpu, EXC_SECUREFAULT);
+        return;
+    }
+    arm_take_insn_fault(cpu);
+}
+
+/* The instruction at pc is outside the window of permitted fetches: look it
+ * up. Returns false, with the window around pc, if it may run; otherwise its
+ * fault has been taken, and the instruction never runs.
+ *
+ * ARMv8-M: Non-secure code may not execute from Secure memory, and may fetch
+ * from the non-secure-callable window only what a gateway entry is: SG.
+ * Anything else there, or any fetch from other Secure memory, is an invalid
+ * entry point (SecureFault INVEP). The window is the 4 KB page clamped to the
+ * SAU region boundaries around the PC, so a page that holds both the callable
+ * window and Secure code is re-checked at each boundary.
+ *
+ * MPU: MemManage IACCVIOL, which names no address: the frame holds the PC. */
+static bool __attribute__((noinline, cold)) arm_fetch_refused(arm_cpu_t *cpu, uint32_t pc) {
+    uint32_t base = 0, len = 0xFFFFFFFFu;
+    if (cpu->tz_enabled && !cpu->secure) {
+        arm_sec_attr_t attr = arm_security_attr(cpu, pc);
+        if (attr == ARM_SEC_NONSECURE) {
+            arm_sau_uniform_window(cpu, pc, &base, &len);
+        } else if (attr == ARM_SEC_NSC &&
+                   fetch16(cpu, pc) == 0xE97Fu && fetch16(cpu, pc + 2) == 0xE97Fu) {
+            /* SG: executes and switches to Secure. The window stays empty,
+             * so nothing else in the callable region is ever taken on
+             * trust. */
+            len = 0;
+        } else {
+            /* INVEP names no address: no SFAR, no SFARVALID. */
+            arm_tz_trace(cpu, "fetch-invep", pc, (uint32_t)attr);
+            cpu->sfsr |= ARM_SFSR_INVEP;
+            cpu->fetch_ok_len = 0;
+            for (int i = 0; i < cpu->dbg_skip_n; i++)
+                cpu->dbg_skip[i].started = false;   /* never fetched: the debug skip stays */
+            arm_exception_entry(cpu, EXC_SECUREFAULT);
+            return true;
+        }
+    }
+    if (cpu->mpu_on) {
+        arm_mpu_window_t w;
+        bool permitted = arm_mpu_permits(cpu, pc, ARM_MPU_EXEC, cpu->mpu_privileged, &w);
+        if (permitted && w.len != 0xFFFFFFFFu) {
+            /* The last halfword stays outside the window: an instruction of
+             * two halfwords there needs both to be permitted. */
+            w.len -= 2;
+            if (pc - w.base >= w.len && fetch16(cpu, pc) >= 0xE800u) {
+                arm_mpu_window_t next;
+                permitted = arm_mpu_permits(cpu, pc + 2, ARM_MPU_EXEC,
+                                            cpu->mpu_privileged, &next);
+            }
+        }
+        if (!permitted) {
+            cpu->fetch_ok_len = 0;
+            for (int i = 0; i < cpu->dbg_skip_n; i++)
+                cpu->dbg_skip[i].started = false;
+            cpu->cfsr |= ARM_CFSR_IACCVIOL;
+            arm_take_fault(cpu, EXC_MEMMANAGE, ARM_SHCSR_MEMFAULTENA);
+            return true;
+        }
+        /* Both windows hold pc (or its halfword is the last): intersect. */
+        uint32_t lo = base > w.base ? base : w.base;
+        uint64_t hi = (uint64_t)base + len, whi = (uint64_t)w.base + w.len;
+        if (whi < hi) hi = whi;
+        base = lo;
+        len = hi > lo ? (uint32_t)(hi - lo) : 0;
+    }
+    cpu->fetch_ok_base = base;
+    cpu->fetch_ok_len = len;
+    return false;
 }
 
 static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
@@ -2306,40 +2438,15 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
 #endif
         }
 
-        /* ARMv8-M: Non-secure code may not execute from Secure memory, and
-         * may fetch from the non-secure-callable window only what a gateway
-         * entry is: SG. Anything else there, or any fetch from other Secure
-         * memory, is an invalid entry point (SecureFault INVEP, taken at
-         * the fetch so the instruction never runs). Attribution is looked
-         * up once per window over which it cannot change — the 4 KB page
-         * clamped to the SAU region boundaries around the PC, so a page
-         * that holds both the callable window and Secure code is
-         * re-checked at each boundary — and only while running Non-secure
-         * on a part with the security extension, so the ordinary path is
-         * one predicted branch against the cached window. */
-        if (__builtin_expect(cpu->tz_enabled && !cpu->secure, 0) &&
-            pc - cpu->fetch_ok_base >= cpu->fetch_ok_len) {
-            arm_sec_attr_t attr = arm_security_attr(cpu, pc);
-            if (attr == ARM_SEC_NONSECURE) {
-                arm_sau_uniform_window(cpu, pc, &cpu->fetch_ok_base,
-                                       &cpu->fetch_ok_len);
-            } else if (attr == ARM_SEC_NSC &&
-                       FETCH16(pc) == 0xE97Fu && FETCH16(pc + 2) == 0xE97Fu) {
-                /* SG: executes below and switches to Secure. The window
-                 * stays empty, so nothing else in the callable region is
-                 * ever taken on trust. */
-            } else {
-                /* INVEP names no address: no SFAR, no SFARVALID. */
-                arm_tz_trace(cpu, "fetch-invep", pc, (uint32_t)attr);
-                cpu->sfsr |= ARM_SFSR_INVEP;
-                cpu->fetch_ok_len = 0;
-                cpu->instructions++;
-                remaining--;
-                for (int i = 0; i < cpu->dbg_skip_n; i++)
-                    cpu->dbg_skip[i].started = false;   /* never fetched: the debug skip stays */
-                arm_exception_entry(cpu, EXC_SECUREFAULT);
-                continue;
-            }
+        /* May this instruction be fetched? Looked up once per window over
+         * which the answer cannot change, so the ordinary path is one
+         * predicted branch. */
+        if (__builtin_expect(cpu->access_checked, 0) &&
+            pc - cpu->fetch_ok_base >= cpu->fetch_ok_len &&
+            arm_fetch_refused(cpu, pc)) {
+            cpu->instructions++;
+            remaining--;
+            continue;
         }
 
         /* Per-instruction debug facilities (PC watchpoints, the one-shot
@@ -2429,6 +2536,7 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
             (cpu->idle.state != ARM_IDLE_DRY ||
              (arm_idle_dry_fail(cpu, ARM_IDLE_WHY_TRAP), 0)) &&
             handle_fw_trap(cpu)) {
+            if (__builtin_expect(arm_insn_refused(cpu), 0)) arm_take_trap_fault(cpu);
             cpu->instructions++;
             remaining--;
             continue;
@@ -2437,6 +2545,7 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
             (cpu->idle.state != ARM_IDLE_DRY ||
              (arm_idle_dry_fail(cpu, ARM_IDLE_WHY_TRAP), 0)) &&
             handle_rom_trap(cpu)) {
+            if (__builtin_expect(arm_insn_refused(cpu), 0)) arm_take_trap_fault(cpu);
             cpu->instructions++;
             remaining--;
             /* ResetDevice: the reset is taken at the trap's boundary, as
@@ -3126,7 +3235,10 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                         if (hw1 & 1) arm_set_faultmask(cpu);
                     } else {
                         if (hw1 & 2) cpu->primask = 0;
-                        if (hw1 & 1) cpu->faultmask = 0;
+                        if (hw1 & 1) {
+                            cpu->faultmask = 0;
+                            arm_update_access_checks(cpu);
+                        }
                         /* Re-evaluate any IRQs that pended while PRIMASK was 1.
                          * Without this, an IRQ that pends during a critical
                          * section is deferred until the next set_pending call
@@ -4042,6 +4154,7 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                             case 19:
                                 if (val & 1) arm_set_faultmask(cpu);
                                 else         cpu->faultmask = 0;
+                                arm_update_access_checks(cpu);
                                 if (cpu->faultmask == 0 && cpu->nvic &&
                                     ((arm_nvic_t *)cpu->nvic)->has_pending)
                                     arm_nvic_check_pending((arm_nvic_t *)cpu->nvic);
@@ -4635,7 +4748,7 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
             if (!cpu->secure_fault_undo && cpu->insn_fault) {
                 fprintf(stderr, "ARM bus refusal at 0x%08x lost to an "
                         "INVIS/INVEP SecureFault, PC=0x%08x\n",
-                        cpu->bus_fault_addr, cpu->insn_snap.reg[ARM_PC]);
+                        cpu->fault_addr, cpu->insn_snap.reg[ARM_PC]);
                 abort();
             }
 #endif

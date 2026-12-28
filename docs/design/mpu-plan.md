@@ -1,6 +1,6 @@
 # An MPU for the Cortex-M cores
 
-**Status: step 1 is done, 2026-12-28. The MPU itself is not there yet.**
+**Status: steps 1 and 2 are done, 2026-12-28: the MPU of the CC2538, nRF52840 and CC13x2 works, except while stacking.**
 
 **Goal:** firmware that uses the memory protection unit (MPU) should fault in
 Cooja-NG where it would fault on the chip. Today the MPU registers read as
@@ -50,8 +50,7 @@ in the region check itself.
 access_checked = (tz_enabled && !secure) || unprivileged || mpu_on;
 ```
 
-The first two are done (`arm_access_blocks()`, `arm_update_access_checks()`);
-`mpu_on` comes with step 2.
+This is `arm_access_blocks()` and `arm_update_access_checks()`.
 
 The helper then calls the TrustZone check, the MPU check or both. Four places
 use the flag:
@@ -155,6 +154,8 @@ compiled access, so it is left out until a real workload needs it.
 - UsageFaults other than `STKOF`, such as undefined instructions.
 - The MPU part of the `TT` instruction's answer.
 - The cost in cycles of a fault, beyond a normal exception entry.
+- The reads of the CC2538's `Crc32` and `ProgramFlash` ROM routines, which run
+  natively. `memcpy`, `memset`, `memmove` and `memcmp` in ROM are checked.
 
 ## Steps
 
@@ -165,6 +166,7 @@ Each step is a change of its own, with tests, and passes the baseline check.
    changed the wrong mask. See *Results of step 1*.
 2. **MPU for ARMv7-M.** The flag, the registers, data and fetch checks. Gate:
    `arm-bench` against main, one benchmark at a time, with clang and gcc.
+   **Done.** See *Results of step 2*.
 3. **Faults while stacking.**
 4. **ARMv8-M.** Its region rules, the two MPUs, and the stack limits.
 5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
@@ -206,10 +208,39 @@ Each step is a change of its own, with tests, and passes the baseline check.
   are not.
 - Two details in the interpreter loop decided the speed, and step 2 must keep
   them. Testing one combined flag at the start of every instruction instead of
-  the separate fields cost up to 5 %, and calling a function from the `SVC` case slowed
-  the conditional branches next to it. The shared check of the data accesses
+  the separate fields cost up to 5 %, and calling a function from the
+  `SVC` case slowed the conditional branches next to it. The shared check of the data accesses
   cost nothing that could be measured.
 - Not modelled: lockup. A fault inside HardFault enters HardFault again.
+
+## Results of step 2
+
+- Contiki-NG firmware with the stack guard and non-executable RAM, on the
+  CC2538 and nRF52840: a stack overflow by recursion, one by a large `memset`
+  (CC2538), and a call to code in RAM each fault at the access, reboot and are
+  reported. The same images without faults print what they print on main.
+- `check-baseline.sh` is identical to main, and so are the RIOT, OpenThread
+  and Contiki-NG examples. Two Zephyr examples (nRF52840) differ, by about
+  30 us in the firmware's own time from the first line: Zephyr now finds an
+  MPU and sets it up. With `CSIM_ARM_MPU=0` they are identical. With registers
+  that respond and nothing enforced, the output equals that with the MPU, so
+  no access is refused and the model adds no cycles.
+- The region rules agree with a second, simple version of them for 120,000
+  random addresses.
+- Speed against main, wall time of a run, best of four:
+
+  | | MPU not used | protections on |
+  |---|---:|---:|
+  | 3-node RPL-UDP, CC2538 | 0 % | +28 % |
+  | 3-node RPL-UDP, nRF52840 | 0 % | +18 % |
+  | TSCH, Firefly | +2 % | +15 % |
+  | OpenThread, nRF52840 | +2 % | |
+
+  `arm-bench` `fw-cc2538-udp`: -0.4 % with clang, +5 % with gcc 16. The
+  synthetic benchmarks are where step 1 left them (gcc `it-block`: +6 %).
+  `fw-zephyr-sync`: 5.6 times slower with clang and 6.4 with gcc, almost all
+  of it because the JIT is off; with the JIT off on both sides, the checks
+  cost 10 %.
 
 ## Decisions
 
