@@ -223,6 +223,8 @@ python3 tools/check-acks.py line.pcap --min-gap-us 190 --first-try 2:3
 ./build/test_runner fwvar                   # firmware-variable reads (sim_fwvar), canvas layers
                                             # (sim_layer), struct layouts, overlays from packets,
                                             # overlay descriptors
+tools/check-mpu-qemu.sh                         # optional: MPU faults around exceptions, random cases,
+                                                # same output as QEMU (needs qemu-system-arm, arm-none-eabi-gcc)
 tools/check-shell.sh                        # scripted pass/fail, piped session (sequential, deterministic),
                                             # --paused, speed change, deadlock, determinism diffs
 python3 tools/check-shell-tty.py            # terminal-only paths via a pseudo-terminal (editor, "!cmd",

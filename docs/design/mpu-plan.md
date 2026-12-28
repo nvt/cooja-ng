@@ -250,7 +250,7 @@ Each step is a change of its own, with tests, and passes the baseline check.
   (nRF52840) and in QEMU's `mps2-an385`: which handlers run, in which order,
   with which `EXC_RETURN`, stack pointer, `CFSR`, `HFSR` and `MMFAR`. The
   cases vary the stack, the priorities, the permissions, the privilege and
-  what the handlers do. The program is not in the repository.
+  what the handlers do. `tools/check-mpu-qemu.sh` repeats this.
 - That comparison found one error in the first version: a frame that can be
   read but not written, with an interrupt waiting. The chip tail-chains and
   touches no frame; the model unstacked and stacked again, and faulted. It
