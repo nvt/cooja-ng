@@ -619,6 +619,10 @@ int arm_nvic_take_pending(arm_nvic_t *nvic) {
 }
 
 void arm_nvic_check_pending(arm_nvic_t *nvic) {
+    if (nvic->cpu->in_access) {
+        nvic->has_pending = true;   /* looked at after the instruction */
+        return;
+    }
     int exc = arm_nvic_take_pending(nvic);
     if (exc < 0) return;
     nvic->active_exception = exc;

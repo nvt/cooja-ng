@@ -27,6 +27,12 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
 ### Fixed
 - ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An
   exception return now clears FAULTMASK, except from NMI.
+- ARM: an interrupt that an instruction raises itself, such as a store to
+  `NVIC_ISPR`, is taken after that instruction. It was entered in the middle:
+  a base register lost its write-back, and in an IT block the next
+  instruction was treated as conditional too after the return. A handler that
+  ends with a conditional return (`BXNE LR`) no longer changes the flags and
+  the IT block of the code it interrupted.
 - **A receiver exactly at the UDGM range now receives.**  The medium's
   neighbour lists, reach test and reception probability counted a node at
   exactly `tx_range` as in range, but the byte filter for bytes outside a

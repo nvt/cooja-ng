@@ -4331,6 +4331,71 @@ static void test_exception_masks(void) {
     }
 }
 
+/* An interrupt raised by an instruction itself is taken after it. The store
+ * goes to NVIC_ISPR; the handler returns at once. */
+static void test_interrupt_by_own_access(void) {
+    if (verbose) printf("--- Interrupt raised by an instruction ---\n");
+    static const struct { const char *name; uint16_t code[4]; int steps; uint32_t r2, next; } t[] = {
+        { "STR with write-back",   { 0xF842, 0x1B04, 0xBF00, 0xBF00 }, 1, 0xE000E204, 4 },
+        { "STMIA with write-back", { 0xC202, 0xBF00, 0xBF00, 0xBF00 }, 1, 0xE000E204, 2 },
+        { "STREQ, last in its IT block", { 0xBF08, 0x6011, 0x2B00, 0xBF00 }, 2, 0xE000E200, 4 },
+        { "MSREQ PRIMASK",         { 0xBF08, 0xF384, 0x8810, 0x2B00 }, 2, 0xE000E200, 6 },
+    };
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    for (int i = 0; i < 4; i++) {
+        priv_setup(&cpu, &nvic);
+        nvic.iser[0] = 1;
+        for (uint32_t k = 0; k < 4; k++) write_thumb16(&cpu, CODE_BASE + 2 * k, t[i].code[k]);
+        cpu.reg[1] = 1;
+        cpu.reg[2] = 0xE000E200;
+        cpu.reg[3] = 5;
+        cpu.xpsr = (1u << 24) | (1u << 30);              /* EQ */
+        if (i == 3) {
+            cpu.primask = 1;
+            arm_nvic_set_pending(&nvic, 0);
+        }
+        arm_step(&cpu, t[i].steps);
+        assert_eq(t[i].name, PRIV_IRQ, cpu.reg[ARM_PC]);
+        assert_eq("... base register", t[i].r2, cpu.reg[2]);
+        uint32_t frame = cpu.reg[ARM_SP];
+        assert_eq("... stacked r2", t[i].r2, arm_read32(&cpu, frame + 8));
+        assert_eq("... stacked PC = the next instruction", CODE_BASE + t[i].next,
+                  arm_read32(&cpu, frame + 24));
+        assert_eq("... in no IT block", 0, arm_read32(&cpu, frame + 28) & 0x06000C00);
+        arm_step(&cpu, 2);                               /* return, next instruction */
+        assert_eq("... r1 unchanged", 1, cpu.reg[1]);
+        if (i >= 2)                                      /* CMP r3, #0 */
+            assert_eq("... the next instruction is not in the block", 0, cpu.xpsr >> 30 & 1);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* A conditional return: BXNE LR into an IT block with other flags. */
+    priv_setup(&cpu, &nvic);
+    write_thumb16(&cpu, PRIV_IRQ, 0x2B00);               /* CMP r3, #0 */
+    write_thumb16(&cpu, PRIV_IRQ + 2, 0xBF18);           /* IT NE */
+    write_thumb16(&cpu, PRIV_IRQ + 4, 0x4770);           /* BXNE LR */
+    write_thumb16(&cpu, CODE_BASE, 0xBF04);              /* ITT EQ */
+    write_thumb16(&cpu, CODE_BASE + 2, 0x2407);          /* MOVEQ r4, #7 */
+    write_thumb16(&cpu, CODE_BASE + 4, 0x2508);          /* MOVEQ r5, #8 */
+    cpu.reg[3] = 5;
+    cpu.reg[4] = cpu.reg[5] = 0;
+    cpu.xpsr = (1u << 24) | (1u << 30);
+    arm_step(&cpu, 1);
+    uint8_t it = cpu.it_state;
+    nvic.iser[0] = 1;
+    arm_nvic_set_pending(&nvic, 0);
+    arm_step(&cpu, 3);
+    assert_eq("conditional return: PC", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    assert_eq("... flags of the code returned to", 1, cpu.xpsr >> 30 & 1);
+    assert_eq("... and its ITSTATE", it, cpu.it_state);
+    arm_step(&cpu, 2);
+    assert_eq("... the first of its block", 7, cpu.reg[4]);
+    assert_eq("... the second", 8, cpu.reg[5]);
+    assert_eq("... the block ended", 0, cpu.it_state & 0xF);
+    arm_cpu_destroy(&cpu);
+}
+
 /* Run one instruction in unprivileged Thread mode. */
 static void unpriv_step(arm_cpu_t *cpu, uint16_t hw1, uint16_t hw2) {
     write_thumb32(cpu, CODE_BASE, hw1, hw2);
@@ -5106,6 +5171,7 @@ int run_arm_correctness_tests(int v) {
     test_exception_return_align();
     test_svc();
     test_exception_masks();
+    test_interrupt_by_own_access();
     test_unprivileged();
     test_mpu_registers();
     test_mpu_rules();

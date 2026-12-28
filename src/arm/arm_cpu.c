@@ -476,6 +476,33 @@ static inline bool arm_access_blocks(arm_cpu_t *cpu, uint32_t addr, bool write) 
     return arm_access_blocks_slow(cpu, addr, write);
 }
 
+/* The core's own access to something other than SRAM or flash. An interrupt
+ * that it raises (a store to NVIC_ISPR, a peripheral that finishes at once)
+ * is taken at the end of the instruction: entered in the middle, it would
+ * save an ITSTATE that still counts this instruction, and a base register
+ * without its write-back. */
+#define ARM_CORE_READ(bits)                                                     \
+    static uint##bits##_t __attribute__((noinline))                             \
+    arm_core_read##bits(arm_cpu_t *cpu, uint32_t addr) {                        \
+        cpu->in_access = true;                                                  \
+        uint##bits##_t val = arm_read##bits(cpu, addr);                         \
+        cpu->in_access = false;                                                 \
+        return val;                                                             \
+    }
+#define ARM_CORE_WRITE(bits)                                                    \
+    static void __attribute__((noinline))                                       \
+    arm_core_write##bits(arm_cpu_t *cpu, uint32_t addr, uint##bits##_t val) {   \
+        cpu->in_access = true;                                                  \
+        arm_write##bits(cpu, addr, val);                                        \
+        cpu->in_access = false;                                                 \
+    }
+ARM_CORE_READ(32)
+ARM_CORE_READ(16)
+ARM_CORE_READ(8)
+ARM_CORE_WRITE(32)
+ARM_CORE_WRITE(16)
+ARM_CORE_WRITE(8)
+
 static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
     addr &= ~3u;
     if (arm_access_blocks(cpu, addr, false)) return 0;
@@ -489,7 +516,7 @@ static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
         return (uint32_t)cpu->flash[off] | ((uint32_t)cpu->flash[off+1]<<8) |
                ((uint32_t)cpu->flash[off+2]<<16) | ((uint32_t)cpu->flash[off+3]<<24);
     }
-    return arm_read32(cpu, addr);
+    return arm_core_read32(cpu, addr);
 }
 
 static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
@@ -503,7 +530,7 @@ static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
         uint32_t off = addr - cpu->flash_base;
         return cpu->flash[off] | (cpu->flash[off+1]<<8);
     }
-    return arm_read16(cpu, addr);
+    return arm_core_read16(cpu, addr);
 }
 
 static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
@@ -512,7 +539,7 @@ static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
         return cpu->sram[addr - cpu->sram_base];
     if (addr >= cpu->flash_base && addr < cpu->flash_end)
         return cpu->flash[addr - cpu->flash_base];
-    return arm_read8(cpu, addr);
+    return arm_core_read8(cpu, addr);
 }
 
 static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
@@ -526,7 +553,7 @@ static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
         cpu->sram[off+3] = (val >> 24) & 0xFF;
         return;
     }
-    arm_write32(cpu, addr, val);
+    arm_core_write32(cpu, addr, val);
 }
 
 static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
@@ -538,7 +565,7 @@ static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
         cpu->sram[off+1] = (val >> 8) & 0xFF;
         return;
     }
-    arm_write16(cpu, addr, val);
+    arm_core_write16(cpu, addr, val);
 }
 
 static inline void mem_write8(arm_cpu_t *cpu, uint32_t addr, uint8_t val) {
@@ -547,7 +574,7 @@ static inline void mem_write8(arm_cpu_t *cpu, uint32_t addr, uint8_t val) {
         cpu->sram[addr - cpu->sram_base] = val;
         return;
     }
-    arm_write8(cpu, addr, val);
+    arm_core_write8(cpu, addr, val);
 }
 
 static inline uint32_t mem_read32_unaligned(arm_cpu_t *cpu, uint32_t addr) {
@@ -1041,6 +1068,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->fault_addr = 0;
     cpu->insn_fault = ARM_INSN_FAULT_NONE;
     cpu->insn_snap_valid = false;
+    cpu->in_access = cpu->it_restored = false;
     cpu->exc_crossed_domain = false;
     cpu->exc_bg_secure = false;
     cpu->fetch_ok_base = cpu->fetch_ok_len = 0;
@@ -1533,6 +1561,10 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
         arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
         return;
     }
+    /* A conditional return, as in "IT EQ; BXEQ LR": ITSTATE and the flags are
+     * about to be those of the code returned to. The end of this instruction
+     * must not advance the one and restore the others. */
+    bool conditional = (cpu->it_state & 0xFu) != 0;
     /* The return clears FAULTMASK, except from NMI. */
     if ((cpu->xpsr & 0x1FFu) != EXC_NMI) cpu->faultmask = 0;
 
@@ -1572,6 +1604,7 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
     /* Restore IT state from xPSR bits [26:25] and [15:10] */
     cpu->it_state = (uint8_t)(((cpu->xpsr >> 25) & 0x3) |
                               (((cpu->xpsr >> 10) & 0x3F) << 2));
+    cpu->it_restored = conditional;
 
     /* Unstacked SP (account for the alignment padding in xPSR bit 9). The
      * bit belongs to the frame only; it is not part of the live xPSR. */
@@ -4232,19 +4265,12 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                                 else                    cpu->psp = val;
                                 break;
                             case 16:
+                                /* An interrupt that this or a change of
+                                 * BASEPRI or FAULTMASK unmasks is taken
+                                 * after the instruction. */
                                 cpu->primask = val & 1;
-                                /* Like CPSIE i above — when PRIMASK clears,
-                                 * re-evaluate pending IRQs that may have been
-                                 * deferred during the critical section. */
-                                if (cpu->primask == 0 && cpu->nvic &&
-                                    ((arm_nvic_t *)cpu->nvic)->has_pending)
-                                    arm_nvic_check_pending((arm_nvic_t *)cpu->nvic);
                                 break;
                             case 17: cpu->basepri = val & 0xFF;
-                                /* Lowering BASEPRI may unmask a pending IRQ. */
-                                if (cpu->nvic &&
-                                    ((arm_nvic_t *)cpu->nvic)->has_pending)
-                                    arm_nvic_check_pending((arm_nvic_t *)cpu->nvic);
                                 break;
                             case 18: /* BASEPRI_MAX: writes BASEPRI only if it
                                       * raises the masking (higher priority / a
@@ -4258,9 +4284,6 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                                 if (val & 1) arm_set_faultmask(cpu);
                                 else         cpu->faultmask = 0;
                                 arm_update_access_checks(cpu);
-                                if (cpu->faultmask == 0 && cpu->nvic &&
-                                    ((arm_nvic_t *)cpu->nvic)->has_pending)
-                                    arm_nvic_check_pending((arm_nvic_t *)cpu->nvic);
                                 break;
                             case 20: { /* CONTROL */
                                 bool new_psp = (val & 2) != 0;
@@ -4809,14 +4832,17 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
 
         insn_done:
         /* Restore flags for Thumb-16 in IT block (suppress implicit S) */
-        if (it_suppress_flags) {
+        if (it_suppress_flags && !cpu->it_restored) {
             cpu->xpsr = (cpu->xpsr & ~(APSR_N | APSR_Z | APSR_C | APSR_V))
                       | saved_flags_it;
         }
 
         /* Advance IT state after each executed instruction */
         if (in_it) {
-            cpu->it_state = (cpu->it_state & 0xE0) | ((cpu->it_state << 1) & 0x1F);
+            if (__builtin_expect(cpu->it_restored, 0))
+                cpu->it_restored = false;
+            else
+                cpu->it_state = (cpu->it_state & 0xE0) | ((cpu->it_state << 1) & 0x1F);
         }
 
         cpu->instructions++;

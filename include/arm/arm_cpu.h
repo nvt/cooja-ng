@@ -133,6 +133,8 @@ typedef struct arm_cpu {
      * state changes. While it is set no compiled block runs, since the
      * JIT's inline SRAM path has no check. */
     bool      access_checked;
+    bool      in_access;          /* inside a peripheral access of an instruction */
+    bool      it_restored;        /* a conditional exception return set it_state */
     bool      mpu_on;             /* the MPU applies now (arm_mpu_applies) */
     bool      mpu_privileged;     /* ... to this privilege */
 
