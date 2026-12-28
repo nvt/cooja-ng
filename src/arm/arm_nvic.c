@@ -114,7 +114,7 @@ static int nvic_read(void *user_data, uint32_t addr) {
                 /* VECTPENDING: report the highest-priority pending system
                  * exception (lowest priority value wins). */
                 int best = 0, best_prio = 256;
-                for (int exc = 4; exc < 16; exc++) {
+                for (int exc = EXC_HARDFAULT; exc < 16; exc++) {
                     if (!(nvic->sys_pending & (1u << exc))) continue;
                     int prio = arm_nvic_get_priority(nvic, exc);
                     if (prio < best_prio) { best_prio = prio; best = exc; }
@@ -517,18 +517,27 @@ uint32_t arm_nvic_get_vector(arm_nvic_t *nvic, int exception_num) {
     return arm_read32(nvic->cpu, nvic->vtor + exception_num * 4);
 }
 
-void arm_nvic_check_pending(arm_nvic_t *nvic) {
+void arm_nvic_pend(arm_nvic_t *nvic, int exception_num) {
+    if (exception_num >= 16)
+        nvic->ispr[(exception_num - 16) / 32] |= 1u << ((exception_num - 16) % 32);
+    else
+        nvic->sys_pending |= 1u << exception_num;
+    nvic->has_pending = true;
+    nvic->scan_valid = false;
+}
+
+int arm_nvic_take_pending(arm_nvic_t *nvic) {
     arm_cpu_t *cpu = nvic->cpu;
 
     /* Check PRIMASK */
-    if (cpu->primask & 1) return;
+    if (cpu->primask & 1) return -1;
     /* A core stopped at a shell breakpoint/watchpoint is in debug halt: it
      * dispatches nothing.  Peripherals still pend (a radio byte, console
      * input, a timer), and the IRQ is taken at the release — like PRIMASK.
      * Without this a parked node was vectored from under the debugger,
      * so `reg`/`mem` showed the ISR entry and the breakpoint fired again
      * when the handler returned. */
-    if (cpu->dbg_halted) return;
+    if (cpu->dbg_halted) return -1;
 
     int best_exc, best_prio;
     if (nvic->scan_valid) {
@@ -544,7 +553,7 @@ void arm_nvic_check_pending(arm_nvic_t *nvic) {
         /* Check system exceptions (PendSV, SysTick, ...) — all pending bits
          * compete by priority; none is lost when another is set. */
         if (nvic->sys_pending) {
-            for (int exc = 4; exc < 16; exc++) {
+            for (int exc = EXC_HARDFAULT; exc < 16; exc++) {
                 if (!(nvic->sys_pending & (1u << exc))) continue;
                 int prio = arm_nvic_get_priority(nvic, exc);
                 if (prio < best_prio) {
@@ -577,7 +586,7 @@ void arm_nvic_check_pending(arm_nvic_t *nvic) {
 
     if (best_exc < 0) {
         nvic->has_pending = false;
-        return;
+        return -1;
     }
 
     /* Respect BASEPRI / FAULTMASK.  Cortex-M's BASEPRI, when non-zero, masks
@@ -587,13 +596,13 @@ void arm_nvic_check_pending(arm_nvic_t *nvic) {
      * scheduler's critical section and reads half-updated ready_q state — which
      * crashed the Zephyr boot.  The masked exception stays pending until
      * BASEPRI/FAULTMASK is lowered (an ISER/PRIMASK/BASEPRI write re-checks). */
-    if (cpu->faultmask & 1) return;
-    if (cpu->basepri != 0 && best_prio >= (int)(cpu->basepri & 0xFFu)) return;
+    if (cpu->faultmask & 1) return -1;
+    if (cpu->basepri != 0 && best_prio >= (int)(cpu->basepri & 0xFFu)) return -1;
 
     /* Check if we can preempt the current handler */
     if (nvic->active_exception > 0) {
         int active_prio = arm_nvic_get_priority(nvic, nvic->active_exception);
-        if (best_prio >= active_prio) return; /* Cannot preempt, stay pending */
+        if (best_prio >= active_prio) return -1; /* Cannot preempt, stay pending */
     }
     nvic->has_pending = false;
     nvic->scan_valid = false;   /* we consume the pending bit below */
@@ -606,7 +615,12 @@ void arm_nvic_check_pending(arm_nvic_t *nvic) {
         nvic->sys_pending &= ~(1u << best_exc);
     }
 
-    /* Enter exception */
-    nvic->active_exception = best_exc;
-    arm_exception_entry(cpu, best_exc);
+    return best_exc;
+}
+
+void arm_nvic_check_pending(arm_nvic_t *nvic) {
+    int exc = arm_nvic_take_pending(nvic);
+    if (exc < 0) return;
+    nvic->active_exception = exc;
+    arm_exception_entry(nvic->cpu, exc);
 }

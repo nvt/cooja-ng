@@ -1,6 +1,6 @@
 # An MPU for the Cortex-M cores
 
-**Status: steps 1 and 2 are done, 2026-12-28: the MPU of the CC2538, nRF52840 and CC13x2 works, except while stacking.**
+**Status: steps 1 to 3 are done, 2026-12-28: the MPU of the CC2538, nRF52840 and CC13x2 is complete. The nRF54L15 has none yet.**
 
 **Goal:** firmware that uses the memory protection unit (MPU) should fault in
 Cooja-NG where it would fault on the chip. Today the MPU registers read as
@@ -107,6 +107,8 @@ stored and checked from the start, since a split image programs its own.
 - **Stacking:** if the frame cannot be written on exception entry, set
   `MSTKERR` and take MemManage. If it cannot be read on return, set
   `MUNSTKERR`. This is how a stack guard is usually hit in an interrupt.
+  The fault does not replace the exception being entered: both are pending,
+  and the one with the higher priority runs, on the same frame.
 - **Stack limit** (ARMv8-M): an instruction that moves the stack pointer below
   the limit gives a UsageFault with `STKOF`. If exception entry would do so,
   no frame is written there.
@@ -167,7 +169,7 @@ Each step is a change of its own, with tests, and passes the baseline check.
 2. **MPU for ARMv7-M.** The flag, the registers, data and fetch checks. Gate:
    `arm-bench` against main, one benchmark at a time, with clang and gcc.
    **Done.** See *Results of step 2*.
-3. **Faults while stacking.**
+3. **Faults while stacking.** **Done.** See *Results of step 3*.
 4. **ARMv8-M.** Its region rules, the two MPUs, and the stack limits.
 5. **Contiki-NG firmware as a test.** An RPL network where one node overflows
    its stack, reboots, reports the fault and joins the network again; and the
@@ -241,6 +243,27 @@ Each step is a change of its own, with tests, and passes the baseline check.
   `fw-zephyr-sync`: 5.6 times slower with clang and 6.4 with gcc, almost all
   of it because the JIT is off; with the JIT off on both sides, the checks
   cost 10 %.
+
+## Results of step 3
+
+- A bare-metal program with 6,000 random cases gives the same result here
+  (nRF52840) and in QEMU's `mps2-an385`: which handlers run, in which order,
+  with which `EXC_RETURN`, stack pointer, `CFSR`, `HFSR` and `MMFAR`. The
+  cases vary the stack, the priorities, the permissions, the privilege and
+  what the handlers do. The program is not in the repository.
+- That comparison found one error in the first version: a frame that can be
+  read but not written, with an interrupt waiting. The chip tail-chains and
+  touches no frame; the model unstacked and stacked again, and faulted. It
+  now tail-chains when the MPU refuses the frame. Elsewhere it still unstacks
+  and stacks, as before, so the timing of other firmware does not change.
+- Contiki-NG firmware (CC2538 and nRF52840) whose stack is too full for an
+  interrupt reports a stack overflow. The overflow by recursion of step 2 is
+  now reported as one as well, not as a bad address with an empty frame.
+- Everything compared in step 2 prints the same as after step 2, and the
+  speed is the same within the noise. `fw-cc2538-udp` with gcc went from +5 %
+  to +3 %, so that difference depends on code placement.
+- Not modelled: what a chip does to the part of the frame that is permitted
+  (it is written here), and `ICSR.VECTPENDING` for external interrupts.
 
 ## Decisions
 

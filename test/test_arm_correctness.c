@@ -4653,8 +4653,7 @@ static void test_mpu_data(void) {
     mpu_run(&cpu, 0x6008, 0xBF00, 1);
     assert_eq("unaligned STR across the edge", 0x20001000, cpu.bfar);
 
-    /* PUSH below the stack: the frame then goes to the refused stack, which
-     * is not checked yet. */
+    /* PUSH below the stack: the frame does not fit either. */
     write_thumb16(&cpu, CODE_BASE, 0xB530);              /* PUSH {r4, r5, lr} */
     cpu.reg[ARM_PC] = CODE_BASE;
     cpu.xpsr = 1u << 24;
@@ -4663,7 +4662,7 @@ static void test_mpu_data(void) {
     cpu.reg[ARM_SP] = cpu.msp = 0x20001104;
     arm_step(&cpu, 1);
     assert_eq("PUSH into the region: MemManage", MPU_MM, cpu.reg[ARM_PC]);
-    assert_eq("... CFSR", 0x82, cpu.cfsr);
+    assert_eq("... CFSR = DACCVIOL, MMARVALID, MSTKERR", 0x92, cpu.cfsr);
 
     /* MemManage not enabled: HardFault, which runs without the MPU. */
     nvic.shcsr &= ~ARM_SHCSR_MEMFAULTENA;
@@ -4725,6 +4724,7 @@ static void test_mpu_data(void) {
     /* Unprivileged: no default map, and its own permissions. */
     mpu_region(&cpu, 1, 0x20002000, RASR(8, 1, 0));      /* privileged only */
     mpu_region(&cpu, 2, ARM_FLASH_BASE, RASR(16, 6, 0));
+    mpu_region(&cpu, 3, 0x20007000, RASR(12, 3, 0));     /* its stack */
     cpu.reg[1] = 0x20002000;
     mpu_run(&cpu, 0x6008, 0xBF00, 1);
     assert_eq("privileged store", CODE_BASE + 2, cpu.reg[ARM_PC]);
@@ -4824,6 +4824,222 @@ static void test_mpu_fetch(void) {
     arm_cpu_destroy(&cpu);
 }
 
+/* Exception frames that the MPU refuses. The guard is 256 bytes at
+ * 0x20001000 without access; interrupt 0 (exception 16) is what is entered. */
+#define FRAME_GUARD_END 0x20001100u
+static void frame_setup(arm_cpu_t *cpu, arm_nvic_t *nvic, uint8_t irq_prio, uint8_t mm_prio) {
+    mpu_setup(cpu, nvic, 5);
+    mpu_region(cpu, 0, 0x20001000, RASR(8, 0, 1));
+    nvic->iser[0] = 1;
+    nvic->ipr[0] = irq_prio;
+    nvic->shpr[EXC_MEMMANAGE - 4] = mm_prio;
+    cpu->reg[ARM_SP] = cpu->msp = FRAME_GUARD_END + 8;   /* the frame ends in the guard */
+    cpu->xpsr = 1u << 24;
+    for (uint32_t i = 0; i < 4; i++) cpu->reg[i] = 0xA0 + i;
+    write_thumb16(cpu, CODE_BASE, 0xBF00);
+    write_thumb16(cpu, CODE_BASE + 2, 0xBF00);
+}
+
+static void test_mpu_stacking(void) {
+    if (verbose) printf("--- MPU and exception frames ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+
+    /* The fault and the interrupt compete; the other one stays pending. */
+    static const struct {
+        const char *name; uint8_t irq, mm; bool enabled; int first; uint32_t pc; uint32_t hfsr;
+    } t[] = {
+        { "MemManage above the interrupt",    0x40, 0x20, true,  EXC_MEMMANAGE, MPU_MM,   0 },
+        { "MemManage at the same priority",   0x40, 0x40, true,  EXC_MEMMANAGE, MPU_MM,   0 },
+        { "MemManage below the interrupt",    0x20, 0x40, true,  16,            PRIV_IRQ, 0 },
+        { "MemManage not enabled",            0x20, 0x40, false, EXC_HARDFAULT, PRIV_HF,  1u << 30 },
+    };
+    for (int i = 0; i < 4; i++) {
+        frame_setup(&cpu, &nvic, t[i].irq, t[i].mm);
+        if (!t[i].enabled) nvic.shcsr &= ~ARM_SHCSR_MEMFAULTENA;
+        arm_nvic_set_pending(&nvic, 0);
+        assert_eq(t[i].name, t[i].pc, cpu.reg[ARM_PC]);
+        assert_eq("... IPSR", t[i].first, cpu.xpsr & 0x1FF);
+        assert_eq("... active", t[i].first, nvic.active_exception);
+        assert_eq("... CFSR = MSTKERR", 0x10, cpu.cfsr);
+        assert_eq("... HFSR", t[i].hfsr, cpu.hfsr);
+        assert_eq("... SP moved", FRAME_GUARD_END - 24, cpu.reg[ARM_SP]);
+        assert_eq("... LR", 0xFFFFFFF9u, cpu.reg[ARM_LR]);
+        assert_eq("... interrupt pending", t[i].first != 16, nvic.ispr[0] & 1);
+        assert_eq("... MemManage pending", t[i].first == 16, nvic.sys_pending >> EXC_MEMMANAGE);
+        assert_eq("... nothing in the guard", 0, arm_read32(&cpu, FRAME_GUARD_END - 24));
+        assert_eq("... the rest of the frame", CODE_BASE, arm_read32(&cpu, FRAME_GUARD_END));
+        if (t[i].first == 16) {
+            /* On the return, the fault runs without looking at the frame. */
+            arm_step(&cpu, 1);
+            assert_eq("... the fault follows", MPU_MM, cpu.reg[ARM_PC]);
+            assert_eq("... CFSR unchanged", 0x10, cpu.cfsr);
+            assert_eq("... LR kept", 0xFFFFFFF9u, cpu.reg[ARM_LR]);
+            assert_eq("... SP kept", FRAME_GUARD_END - 24, cpu.reg[ARM_SP]);
+            assert_eq("... taken once", 0, nvic.sys_pending);
+        }
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* A frame just above the guard, and one entirely in it. */
+    frame_setup(&cpu, &nvic, 0x40, 0);
+    cpu.reg[ARM_SP] = cpu.msp = FRAME_GUARD_END + 32;
+    arm_nvic_set_pending(&nvic, 0);
+    assert_eq("frame just above the guard", PRIV_IRQ, cpu.reg[ARM_PC]);
+    assert_eq("... CFSR", 0, cpu.cfsr);
+    arm_step(&cpu, 1);
+    assert_eq("... and returned from", CODE_BASE, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+
+    /* The guard above the frame's start: only its last word is refused. */
+    frame_setup(&cpu, &nvic, 0x40, 0);
+    cpu.reg[ARM_SP] = cpu.msp = 0x20001008;
+    arm_nvic_set_pending(&nvic, 0);
+    assert_eq("only the end of the frame refused", MPU_MM, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+
+    /* An SVC, and a data fault whose frame does not fit either. */
+    frame_setup(&cpu, &nvic, 0, 0x20);
+    nvic.shpr[EXC_SVCALL - 4] = 0x40;
+    arm_nvic_check_pending(&nvic);                       /* nothing: remembered */
+    write_thumb16(&cpu, CODE_BASE, 0xDF00);
+    arm_step(&cpu, 1);
+    assert_eq("SVC: MemManage first", MPU_MM, cpu.reg[ARM_PC]);
+    assert_eq("... SVCall pending", 1u << EXC_SVCALL, nvic.sys_pending);
+    mpu_region(&cpu, 0, 0x20001000, 0);                  /* the handler repairs it */
+    for (uint32_t i = 0; i < 8; i++)
+        arm_write32(&cpu, cpu.reg[ARM_SP] + 4 * i, i == 6 ? CODE_BASE + 2 : i == 7 ? 1u << 24 : 0);
+    write_thumb16(&cpu, CODE_BASE + 2, 0xB662);          /* CPSIE i */
+    cpu.primask = 1;
+    arm_step(&cpu, 1);
+    assert_eq("... SVCall still masked", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    arm_step(&cpu, 1);
+    assert_eq("... SVCall next", PRIV_SVC, cpu.reg[ARM_PC]);
+    arm_step(&cpu, 1);
+    assert_eq("... then the thread", CODE_BASE + 4, cpu.reg[ARM_PC]);
+    arm_cpu_destroy(&cpu);
+    for (int enabled = 0; enabled < 2; enabled++) {
+        frame_setup(&cpu, &nvic, 0, 0x20);
+        if (!enabled) nvic.shcsr &= ~ARM_SHCSR_MEMFAULTENA;
+        cpu.reg[1] = 0x20001000;
+        write_thumb16(&cpu, CODE_BASE, 0x6008);
+        arm_step(&cpu, 1);
+        assert_eq("data fault without a frame", enabled ? MPU_MM : PRIV_HF, cpu.reg[ARM_PC]);
+        assert_eq("... CFSR", 0x92, cpu.cfsr);
+        assert_eq("... MMFAR = the access", 0x20001000, cpu.bfar);
+        assert_eq("... one exception", 0, nvic.sys_pending);
+        assert_eq("... active", enabled ? EXC_MEMMANAGE : EXC_HARDFAULT, nvic.active_exception);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* A nested interrupt: the priority that counts is that of the handler
+     * that was interrupted, not of the exception being entered. */
+    for (int mm = 0x20; mm <= 0x40; mm += 0x10) {
+        frame_setup(&cpu, &nvic, 0x10, (uint8_t)mm);
+        nvic.shpr[EXC_SVCALL - 4] = 0x30;
+        cpu.xpsr = (1u << 24) | EXC_SVCALL;
+        nvic.active_exception = EXC_SVCALL;
+        arm_nvic_set_pending(&nvic, 0);
+        assert_eq(mm == 0x20 ? "nested: MemManage can preempt the handler"
+                             : "nested: MemManage cannot, HardFault",
+                  mm == 0x20 ? PRIV_IRQ : PRIV_HF, cpu.reg[ARM_PC]);
+        assert_eq("... LR", 0xFFFFFFF1u, cpu.reg[ARM_LR]);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* NMI is above the HardFault, which stays pending. */
+    frame_setup(&cpu, &nvic, 0, 0);
+    nvic.shcsr = 0;
+    nvic.active_exception = EXC_NMI;
+    arm_exception_entry(&cpu, EXC_NMI);
+    assert_eq("NMI: entered", EXC_NMI, cpu.xpsr & 0x1FF);
+    assert_eq("... HardFault pending", 1u << EXC_HARDFAULT, nvic.sys_pending);
+    arm_step(&cpu, 1);
+    assert_eq("... and entered on the return", PRIV_HF, cpu.reg[ARM_PC]);
+    assert_eq("... without another fault", 0x10, cpu.cfsr);
+    arm_cpu_destroy(&cpu);
+
+    /* Unstacking: the handler closes the process stack it interrupted. */
+    for (int pending = 0; pending < 2; pending++) {
+        frame_setup(&cpu, &nvic, 0x40, 0x20);
+        cpu.msp = 0x20007F00;
+        cpu.psp = cpu.reg[ARM_SP] = 0x20002080;
+        cpu.use_psp = true;
+        arm_nvic_set_pending(&nvic, 0);
+        assert_eq("unstacking: the interrupt runs", PRIV_IRQ, cpu.reg[ARM_PC]);
+        mpu_region(&cpu, 1, 0x20002000, RASR(8, 0, 1));
+        if (pending) arm_nvic_set_pending(&nvic, 0);
+        write_thumb16(&cpu, PRIV_IRQ, 0x4720);           /* BX r4 */
+        cpu.reg[4] = cpu.reg[ARM_LR];
+        cpu.reg[ARM_LR] = 0;
+        arm_step(&cpu, 1);
+        assert_eq("... IPSR", pending ? 16 : EXC_MEMMANAGE, cpu.xpsr & 0x1FF);
+        assert_eq(pending ? "... a pending interrupt goes first" : "... MemManage",
+                  pending ? PRIV_IRQ : MPU_MM, cpu.reg[ARM_PC]);
+        assert_eq("... CFSR", pending ? 0 : 0x08, cpu.cfsr);
+        assert_eq("... LR kept", 0xFFFFFFFDu, cpu.reg[ARM_LR]);
+        assert_eq("... on the main stack", 0x20007F00, cpu.reg[ARM_SP]);
+        assert_eq("... frame not unstacked", 0x20002060, cpu.psp);
+        assert_eq("... active", pending ? 16 : EXC_MEMMANAGE, nvic.active_exception);
+        mpu_region(&cpu, 1, 0x20002000, 0);
+        for (uint32_t i = 0; i < 4; i++) cpu.reg[i] = 0;
+        arm_step(&cpu, 1);
+        assert_eq("... opened again: back in the thread", CODE_BASE, cpu.reg[ARM_PC]);
+        assert_eq("... with its registers", 0xA3, cpu.reg[3]);
+        assert_eq("... and its stack", 0x20002080, cpu.reg[ARM_SP]);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* A frame that can be read but not written: the pending interrupt uses it
+     * as it is, and a return without one works. */
+    for (int pending = 0; pending < 2; pending++) {
+        frame_setup(&cpu, &nvic, 0x40, 0x20);
+        cpu.reg[ARM_SP] = cpu.msp = 0x20002080;
+        arm_nvic_set_pending(&nvic, 0);
+        mpu_region(&cpu, 1, 0x20002000, RASR(8, 6, 1));
+        if (pending) arm_nvic_set_pending(&nvic, 0);
+        arm_step(&cpu, 1);
+        assert_eq(pending ? "read-only frame: tail-chained" : "read-only frame: returned",
+                  pending ? PRIV_IRQ : CODE_BASE, cpu.reg[ARM_PC]);
+        assert_eq("... CFSR", 0, cpu.cfsr);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* The frame is read with the privilege of the code returned to. */
+    for (int unpriv = 0; unpriv < 2; unpriv++) {
+        frame_setup(&cpu, &nvic, 0x40, 0x20);
+        cpu.reg[ARM_SP] = cpu.msp = PRIV_SP;
+        arm_nvic_set_pending(&nvic, 0);
+        cpu.control_ns = (uint32_t)unpriv;               /* no region for it */
+        arm_step(&cpu, 1);
+        assert_eq(unpriv ? "return to unprivileged code: refused"
+                         : "return to privileged code",
+                  unpriv ? MPU_MM : CODE_BASE, cpu.reg[ARM_PC]);
+        assert_true("... privileged there", cpu.mpu_privileged);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* Return to a handler: it can be preempted by MemManage, or not. Return
+     * from HardFault: the MPU is off in the handler, on for the frame. */
+    for (int i = 0; i < 3; i++) {
+        frame_setup(&cpu, &nvic, 0x10, i == 1 ? 0x40 : 0x20);
+        nvic.shpr[EXC_SVCALL - 4] = 0x30;
+        cpu.xpsr = (1u << 24) | EXC_SVCALL;
+        nvic.active_exception = i == 2 ? EXC_HARDFAULT : 16;
+        cpu.reg[ARM_SP] = cpu.msp = 0x20002080;
+        arm_exception_entry(&cpu, nvic.active_exception);
+        mpu_region(&cpu, 1, 0x20002000, RASR(8, 0, 1));
+        arm_step(&cpu, 1);
+        assert_eq(i == 0 ? "return to a handler: MemManage" : i == 1
+                         ? "return to a handler above MemManage: HardFault"
+                         : "return from HardFault: MemManage",
+                  i == 1 ? PRIV_HF : MPU_MM, cpu.reg[ARM_PC]);
+        assert_eq("... CFSR = MUNSTKERR", 0x08, cpu.cfsr);
+        assert_eq("... HFSR", i == 1 ? 1u << 30 : 0, cpu.hfsr);
+        arm_cpu_destroy(&cpu);
+    }
+}
+
 /* The ROM routines of the CC2538 run natively; the MPU applies to them. */
 static void test_mpu_rom(void) {
     if (verbose) printf("--- MPU and the native ROM routines ---\n");
@@ -4895,6 +5111,7 @@ int run_arm_correctness_tests(int v) {
     test_mpu_rules();
     test_mpu_data();
     test_mpu_fetch();
+    test_mpu_stacking();
     test_mpu_rom();
     test_ldmdb();
     test_bit_field_ops();

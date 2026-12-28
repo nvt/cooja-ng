@@ -426,6 +426,21 @@ static bool arm_ppb_refuses(const arm_cpu_t *cpu, uint32_t addr) {
     return true;
 }
 
+/* Does the MPU, which is on, refuse this data access? An access never
+ * crosses the edge of a region or a subregion: those are multiples of 32
+ * bytes, and the helpers split an unaligned access into bytes. */
+static bool arm_mpu_refuses(arm_cpu_t *cpu, uint32_t addr, bool write) {
+    bool privileged = cpu->mpu_privileged;
+    if (addr - cpu->mpu_window[privileged][write].base < cpu->mpu_window[privileged][write].len)
+        return false;
+    arm_mpu_window_t w;
+    if (!arm_mpu_permits(cpu, addr, write ? ARM_MPU_WRITE : ARM_MPU_READ, privileged, &w))
+        return true;
+    cpu->mpu_window[privileged][write].base = w.base;
+    cpu->mpu_window[privileged][write].len = w.len;
+    return false;
+}
+
 /* Out of line: arm_access_blocks is inlined into the six mem_* helpers at
  * hundreds of sites. */
 static bool __attribute__((noinline)) arm_access_blocks_slow(arm_cpu_t *cpu,
@@ -437,23 +452,8 @@ static bool __attribute__((noinline)) arm_access_blocks_slow(arm_cpu_t *cpu,
         return true;
     }
     int fault = ARM_INSN_FAULT_NONE;
-    if (cpu->mpu_on) {
-        /* An access never crosses the edge of a region or a subregion:
-         * those are multiples of 32 bytes, and the helpers split an
-         * unaligned access into bytes. */
-        uint32_t base = cpu->mpu_window[cpu->mpu_privileged][write].base;
-        uint32_t len = cpu->mpu_window[cpu->mpu_privileged][write].len;
-        if (addr - base >= len) {
-            arm_mpu_window_t w;
-            if (arm_mpu_permits(cpu, addr, write ? ARM_MPU_WRITE : ARM_MPU_READ,
-                                cpu->mpu_privileged, &w)) {
-                cpu->mpu_window[cpu->mpu_privileged][write].base = w.base;
-                cpu->mpu_window[cpu->mpu_privileged][write].len = w.len;
-            } else {
-                fault = ARM_INSN_FAULT_MEM;
-            }
-        }
-    }
+    if (cpu->mpu_on && arm_mpu_refuses(cpu, addr, write))
+        fault = ARM_INSN_FAULT_MEM;
     if (fault == ARM_INSN_FAULT_NONE && arm_ppb_refuses(cpu, addr))
         fault = ARM_INSN_FAULT_BUS;
     if (fault == ARM_INSN_FAULT_NONE) return false;
@@ -1295,11 +1295,54 @@ void arm_tz_trace(const arm_cpu_t *cpu, const char *what, uint32_t a, uint32_t b
             what, cpu->secure ? "S " : "NS", cpu->reg[ARM_PC], a, b, cpu->reg[ARM_SP]);
 }
 
+/* Does the MPU refuse a part of the exception frame at sp? The frame is 32
+ * bytes, so its first and last word are in every region it touches. */
+static bool arm_frame_refused(arm_cpu_t *cpu, uint32_t sp, bool write) {
+    return cpu->mpu_on && (arm_mpu_refuses(cpu, sp, write) ||
+                           arm_mpu_refuses(cpu, sp + 28, write));
+}
+
+/* The exception that reports a frame the MPU refused: MemManage, or HardFault
+ * if that is not enabled or cannot preempt what runs now. */
+static int arm_frame_fault(arm_cpu_t *cpu, uint32_t cfsr) {
+    arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
+    cpu->cfsr |= cfsr;                       /* it names no address */
+    if (nv && (nv->shcsr & ARM_SHCSR_MEMFAULTENA) &&
+        arm_nvic_get_priority(nv, EXC_MEMMANAGE) < arm_nvic_execution_priority(nv))
+        return EXC_MEMMANAGE;
+    cpu->hfsr |= ARM_HFSR_FORCED;
+    return EXC_HARDFAULT;
+}
+
+/* Exception entry with the MPU on. If the frame at sp cannot be written, the
+ * fault competes with the exception that was being entered (a derived
+ * exception): the one with the higher priority runs, on this same frame, and
+ * the other stays pending. Returns the exception to enter. */
+static int __attribute__((noinline, cold)) arm_frame_not_written(arm_cpu_t *cpu, int exc) {
+    arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
+    if (!nv) return exc;
+    nv->active_exception = (int)(cpu->xpsr & 0x1FFu);   /* not entered yet */
+    int fault = arm_frame_fault(cpu, ARM_CFSR_MSTKERR);
+    int fault_prio = arm_nvic_get_priority(nv, fault);
+    int exc_prio = arm_nvic_get_priority(nv, exc);
+    int first = fault, second = exc;
+    if (exc_prio < fault_prio || (exc_prio == fault_prio && exc < fault)) {
+        first = exc;
+        second = fault;
+    }
+    if (second != first) arm_nvic_pend(nv, second);
+    nv->active_exception = first;
+    return first;
+}
+
 void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
     if (__builtin_expect(cpu->idle.state == ARM_IDLE_DRY, 0)) {
         arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
         return;
     }
+    bool frame_refused = arm_frame_refused(cpu, (cpu->reg[ARM_SP] & ~7u) - 32, true);
+    if (__builtin_expect(frame_refused, 0))
+        exception_num = arm_frame_not_written(cpu, exception_num);
     if (exception_num > 0 && exception_num < 16) {
         cpu->exc_entry_count[exception_num]++;
         if (exception_num >= EXC_HARDFAULT && exception_num <= EXC_SECUREFAULT) {
@@ -1344,14 +1387,24 @@ void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
     saved_xpsr |= ((uint32_t)((cpu->it_state >> 2) & 0x3F) << 10);
     if (sp_align) saved_xpsr |= (1u << 9); /* Mark alignment padding */
 
-    arm_write32(cpu, sp + 0,  cpu->reg[0]);
-    arm_write32(cpu, sp + 4,  cpu->reg[1]);
-    arm_write32(cpu, sp + 8,  cpu->reg[2]);
-    arm_write32(cpu, sp + 12, cpu->reg[3]);
-    arm_write32(cpu, sp + 16, cpu->reg[12]);
-    arm_write32(cpu, sp + 20, cpu->reg[ARM_LR]);
-    arm_write32(cpu, sp + 24, cpu->reg[ARM_PC]);
-    arm_write32(cpu, sp + 28, saved_xpsr);
+    if (__builtin_expect(frame_refused, 0)) {
+        /* What the MPU permits is written; the stack pointer moves anyway. */
+        const uint32_t frame[8] = {
+            cpu->reg[0], cpu->reg[1], cpu->reg[2], cpu->reg[3], cpu->reg[12],
+            cpu->reg[ARM_LR], cpu->reg[ARM_PC], saved_xpsr };
+        for (uint32_t i = 0; i < 8; i++)
+            if (!arm_mpu_refuses(cpu, sp + 4 * i, true))
+                arm_write32(cpu, sp + 4 * i, frame[i]);
+    } else {
+        arm_write32(cpu, sp + 0,  cpu->reg[0]);
+        arm_write32(cpu, sp + 4,  cpu->reg[1]);
+        arm_write32(cpu, sp + 8,  cpu->reg[2]);
+        arm_write32(cpu, sp + 12, cpu->reg[3]);
+        arm_write32(cpu, sp + 16, cpu->reg[12]);
+        arm_write32(cpu, sp + 20, cpu->reg[ARM_LR]);
+        arm_write32(cpu, sp + 24, cpu->reg[ARM_PC]);
+        arm_write32(cpu, sp + 28, saved_xpsr);
+    }
 
     cpu->reg[ARM_SP] = sp;
     cpu->it_state = 0; /* Clear IT state for handler */
@@ -1429,6 +1482,52 @@ void arm_check_pending_exceptions(arm_cpu_t *cpu) {
     (void)cpu;
 }
 
+/* Exception return with the MPU enabled: does it refuse the frame at sp? The
+ * frame is read with the privilege and the priority of the code returned to.
+ *
+ * A pending exception that can run now is tail-chained: it uses the frame as
+ * it is, so nothing is refused. That is only done here where it matters;
+ * exception_return() otherwise unstacks and stacks again. Without one, a
+ * frame that cannot be read is a fault. Either is entered as if the frame
+ * had just been written: LR keeps the EXC_RETURN value, and nothing was
+ * unstacked. Returns true if so. */
+static bool __attribute__((noinline)) arm_unstack_refused(arm_cpu_t *cpu, uint32_t sp,
+                                                          uint32_t exc_return) {
+    arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
+    /* The state returned to. The number of an outer handler is only in the
+     * frame; the core itself keeps the active exceptions elsewhere. */
+    uint32_t ipsr = (exc_return & 8u) ? 0 : arm_read32(cpu, sp + 28) & 0x1FFu;
+    cpu->xpsr = (cpu->xpsr & ~0x1FFu) | ipsr;
+    arm_update_access_checks(cpu);
+    bool readable = !arm_frame_refused(cpu, sp, false);
+    if (readable && !arm_frame_refused(cpu, sp, true)) return false;
+
+    int exc = -1;
+    if (nv) {
+        nv->active_exception = (int)ipsr;
+        exc = arm_nvic_take_pending(nv);
+    }
+    if (exc < 0) {
+        if (readable) return false;
+        exc = arm_frame_fault(cpu, ARM_CFSR_MUNSTKERR);
+    }
+    if (nv) nv->active_exception = exc;
+    if (exc < 16) cpu->exc_entry_count[exc]++;
+    if (exc >= EXC_HARDFAULT && exc <= EXC_SECUREFAULT) {
+        cpu->last_fault_exc = exc;
+        cpu->last_fault_pc = exc_return;
+        cpu->last_fault_bg_secure = cpu->secure;
+    }
+    cpu->reg[ARM_LR] = exc_return;
+    cpu->it_state = 0;
+    cpu->xpsr = (cpu->xpsr & ~0x1FFu) | (uint32_t)exc;
+    arm_update_access_checks(cpu);
+    cpu->reg[ARM_PC] = arm_read32(cpu, cpu->vtor + (uint32_t)exc * 4) & ~1u;
+    cpu->cycles += 12;
+    arm_exc_trace("tail-chain", (uint32_t)exc, cpu->reg[ARM_SP], cpu->reg[ARM_PC]);
+    return true;
+}
+
 static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
     if (__builtin_expect(cpu->idle.state == ARM_IDLE_DRY, 0)) {
         arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
@@ -1456,6 +1555,10 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
      * 0xF9 thread). */
     bool ret_psp = (exc_return & 0x4u) != 0;
     uint32_t sp = ret_psp ? cpu->psp : cpu->msp;
+
+    if (__builtin_expect(cpu->mpu_ctrl != 0, 0) &&
+        arm_unstack_refused(cpu, sp, exc_return))
+        return;
 
     cpu->reg[0]      = arm_read32(cpu, sp + 0);
     cpu->reg[1]      = arm_read32(cpu, sp + 4);
@@ -2116,12 +2219,12 @@ static void arm_take_fault(arm_cpu_t *cpu, int exc, uint32_t enable) {
         exc = EXC_HARDFAULT;
         cpu->hfsr |= ARM_HFSR_FORCED;
     }
-    arm_exception_entry(cpu, exc);
     /* The fault handler is active: an interrupt pended by the same
      * transaction (the security unit's) is taken by the check that follows
      * only if it can preempt the handler; at equal priority it waits, as on
-     * hardware. */
+     * hardware. Set before the entry, which may enter another one. */
     if (nv) nv->active_exception = exc;
+    arm_exception_entry(cpu, exc);
 }
 
 /* Take the fault recorded by the instruction that just ended.

@@ -60,6 +60,8 @@
 #define ARM_AIRCR_BFHFNMINS   (1u << 13)
 #define ARM_CFSR_IACCVIOL     (1u << 0)    /* MMFSR: refused fetch */
 #define ARM_CFSR_DACCVIOL     (1u << 1)    /* MMFSR: refused data access */
+#define ARM_CFSR_MUNSTKERR    (1u << 3)    /* MMFSR: frame not read on return */
+#define ARM_CFSR_MSTKERR      (1u << 4)    /* MMFSR: frame not written on entry */
 #define ARM_CFSR_MMARVALID    (1u << 7)    /* MMFSR: MMFAR holds its address */
 #define ARM_CFSR_PRECISERR    (1u << 9)    /* BFSR.PRECISERR */
 #define ARM_CFSR_BFARVALID    (1u << 15)   /* BFSR.BFARVALID */
@@ -166,6 +168,11 @@ void arm_nvic_clear_pending(arm_nvic_t *nvic, int irq_num);
 
 /* Check if any exception should preempt current execution */
 void arm_nvic_check_pending(arm_nvic_t *nvic);
+/* The pending exception that can run now, no longer pending, or -1. The
+ * caller enters it. */
+int arm_nvic_take_pending(arm_nvic_t *nvic);
+/* Make an exception pending without entering it. */
+void arm_nvic_pend(arm_nvic_t *nvic, int exception_num);
 
 /* Get the vector address for an exception */
 uint32_t arm_nvic_get_vector(arm_nvic_t *nvic, int exception_num);
