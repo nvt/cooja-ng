@@ -188,9 +188,9 @@ int arm_decode_insn(const uint8_t *mem, uint32_t mem_base, uint32_t mem_len,
     }
 
     /* ---- conditional branch: terminates a block ----
-     * cond 0xE is UDF and 0xF is SVC; the interpreter treats both as NOPs,
-     * which is a fidelity gap of its own — not something to reproduce in
-     * generated code.  Both are refused. */
+     * cond 0xE is UDF, which the interpreter treats as a NOP: a fidelity gap
+     * of its own, not something to reproduce in generated code.  0xF is SVC,
+     * which raises an exception.  Both are refused. */
     case 26: case 27: {
         int cond = (hw >> 8) & 0xF;
         if (cond >= 0xE) return reject(out, pc, hw);

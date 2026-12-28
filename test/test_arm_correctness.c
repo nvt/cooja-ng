@@ -2552,6 +2552,19 @@ static void test_trustzone_bus_fault(void) {
     assert_eq("re-exec: LDR faults again", BF_HANDLER, cpu.reg[ARM_PC]);
     assert_eq("re-exec: CFSR set again", 0x8200, cpu.cfsr);
 
+    /* The switch to Non-secure and a refused access in one call: the check
+     * applies from the first Non-secure instruction. */
+    bf_setup(&cpu, &nvic);
+    cpu.secure = true;
+    cpu.msp_ns = BF_NS_SP;
+    cpu.sau_rlar[2] = 0;                         /* the alias is now Secure */
+    cpu.reg[2] = CODE_BASE + 0x10;               /* bit 0 clear: Non-secure */
+    write_flash32(&cpu, ARM_FLASH_BASE + EXC_SECUREFAULT * 4, BF_SF_HANDLER | 1);
+    write_thumb16(&cpu, CODE_BASE, 0x4714);      /* BXNS r2 */
+    write_thumb16(&cpu, CODE_BASE + 0x10, 0x6808);   /* LDR r0, [r1] */
+    arm_step(&cpu, 2);
+    assert_eq("BXNS and refusal in one call: SecureFault", BF_SF_HANDLER, cpu.reg[ARM_PC]);
+
     /* A refusal outside the instruction stream (another bus master: the
      * GDB stub, the FLPR, DMA) is not the core's BusFault. */
     bf_setup(&cpu, &nvic);
@@ -2755,7 +2768,7 @@ static void test_trustzone_bus_fault(void) {
     assert_eq("AUVIOL+refusal: SFAR = the Secure beat", 0x40002000, cpu.sfar);
     assert_eq("AUVIOL+refusal: BusFault not taken (CFSR)", 0, cpu.cfsr);
     assert_eq("AUVIOL+refusal: BusFault not taken (BFAR)", 0, cpu.bfar);
-    assert_true("AUVIOL+refusal: refusal dropped with the take", !cpu.bus_fault_pending);
+    assert_true("AUVIOL+refusal: refusal dropped with the take", !cpu.insn_fault);
     assert_eq("AUVIOL+refusal: one frame, on the NS stack", BF_NS_FRAME, cpu.msp_ns);
     assert_eq("AUVIOL+refusal: stacked PC = the LDRD", CODE_BASE, arm_read32(&cpu, BF_NS_FRAME + 24));
     assert_eq("AUVIOL+refusal: Secure SP = MSP_S, nothing stacked there", 0x20007000, cpu.reg[ARM_SP]);
@@ -4174,6 +4187,284 @@ static void test_cc2538_rom(void) {
     arm_platform_destroy(&plat);
 }
 
+/* SVC, the exception masks and unprivileged Thread mode (no security
+ * extension). PRIV_SVC is the SVCall handler, PRIV_HF the HardFault one,
+ * PRIV_BF the BusFault one; each is BX LR unless a test changes it. */
+#define PRIV_SVC  (CODE_BASE + 0x40)
+#define PRIV_HF   (CODE_BASE + 0x60)
+#define PRIV_BF   (CODE_BASE + 0x80)
+#define PRIV_IRQ  (CODE_BASE + 0xA0)
+#define PRIV_SP   0x20007F00u
+static void priv_setup(arm_cpu_t *cpu, arm_nvic_t *nvic) {
+    setup_arm(cpu);
+    arm_nvic_init(nvic, cpu);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_SVCALL * 4, PRIV_SVC | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_HARDFAULT * 4, PRIV_HF | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_NMI * 4, PRIV_IRQ | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + EXC_BUSFAULT * 4, PRIV_BF | 1);
+    write_flash32(cpu, ARM_FLASH_BASE + 16 * 4, PRIV_IRQ | 1);
+    write_thumb16(cpu, PRIV_SVC, 0x4770);
+    write_thumb16(cpu, PRIV_HF, 0x4770);
+    write_thumb16(cpu, PRIV_BF, 0x4770);
+    write_thumb16(cpu, PRIV_IRQ, 0x4770);
+    nvic->shcsr |= ARM_SHCSR_BUSFAULTENA;
+    cpu->reg[ARM_PC] = CODE_BASE;
+    cpu->reg[ARM_SP] = cpu->msp = PRIV_SP;
+}
+
+static void test_svc(void) {
+    if (verbose) printf("--- SVC ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+
+    priv_setup(&cpu, &nvic);
+    write_thumb16(&cpu, CODE_BASE, 0xDF07);          /* SVC #7 */
+    write_thumb16(&cpu, CODE_BASE + 2, 0x2001);      /* MOVS r0, #1 */
+    arm_step(&cpu, 1);
+    assert_eq("SVC: PC = SVCall handler", PRIV_SVC, cpu.reg[ARM_PC]);
+    assert_eq("SVC: IPSR = 11", EXC_SVCALL, cpu.xpsr & 0x1FF);
+    assert_eq("SVC: active exception", EXC_SVCALL, nvic.active_exception);
+    assert_eq("SVC: stacked PC = the next instruction", CODE_BASE + 2,
+              arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+    arm_step(&cpu, 1);
+    assert_eq("SVC: returned to the next instruction", CODE_BASE + 2, cpu.reg[ARM_PC]);
+    assert_eq("SVC: SP restored", PRIV_SP, cpu.reg[ARM_SP]);
+    arm_step(&cpu, 1);
+    assert_eq("SVC: taken once", 1, cpu.reg[0]);
+    arm_cpu_destroy(&cpu);
+
+    /* In an IT block: the frame holds the state after the SVC, so the rest
+     * of the block runs after the return. */
+    for (int taken = 0; taken < 2; taken++) {
+        priv_setup(&cpu, &nvic);
+        write_thumb16(&cpu, CODE_BASE, 0xBF0C);      /* ITE EQ */
+        write_thumb16(&cpu, CODE_BASE + 2, 0xDF00);  /* SVCEQ #0 */
+        write_thumb16(&cpu, CODE_BASE + 4, 0x2001);  /* MOVNE r0, #1 */
+        write_thumb16(&cpu, CODE_BASE + 6, 0x2102);  /* MOVS r1, #2 */
+        if (taken) cpu.xpsr |= 1u << 30;             /* Z */
+        cpu.reg[0] = cpu.reg[1] = 0;
+        arm_step(&cpu, 2);
+        assert_eq(taken ? "SVC in IT: taken" : "SVC in IT: skipped",
+                  taken ? PRIV_SVC : CODE_BASE + 4, cpu.reg[ARM_PC]);
+        arm_step(&cpu, taken ? 3 : 2);
+        assert_eq("SVC in IT: the other branch", taken ? 0 : 1, cpu.reg[0]);
+        assert_eq("SVC in IT: the block ended", 2, cpu.reg[1]);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* An SVC that cannot preempt is a HardFault. */
+    static const char *const name[] = {
+        "SVC under PRIMASK", "SVC under FAULTMASK", "SVC under BASEPRI",
+        "SVC in a handler of the same priority",
+        "SVC under a lower BASEPRI", "SVC in a handler of a lower priority",
+    };
+    for (int why = 0; why < 6; why++) {
+        priv_setup(&cpu, &nvic);
+        write_thumb16(&cpu, CODE_BASE, 0xDF00);
+        nvic.shpr[EXC_SVCALL - 4] = 0x40;
+        switch (why) {
+            case 0: cpu.primask = 1; break;
+            case 1: cpu.faultmask = 1; break;
+            case 2: cpu.basepri = 0x40; break;
+            case 3: case 5:
+                cpu.xpsr |= 16;
+                nvic.active_exception = 16;
+                nvic.ipr[0] = why == 3 ? 0x40 : 0x60;
+                break;
+            case 4: cpu.basepri = 0x60; break;
+        }
+        arm_step(&cpu, 1);
+        assert_eq(name[why], why < 4 ? PRIV_HF : PRIV_SVC, cpu.reg[ARM_PC]);
+        assert_eq("... active exception", why < 4 ? EXC_HARDFAULT : EXC_SVCALL,
+                  nvic.active_exception);
+        assert_eq("... HFSR", why < 4 ? (int)ARM_HFSR_FORCED : 0, (int)cpu.hfsr);
+        assert_eq("... stacked PC", CODE_BASE + 2, arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+        assert_eq("... nothing left pending", 0, nvic.sys_pending);
+        arm_cpu_destroy(&cpu);
+    }
+}
+
+static void test_exception_masks(void) {
+    if (verbose) printf("--- CPS and FAULTMASK ---\n");
+    static const struct { uint16_t insn; int primask, faultmask; } t[] = {
+        { 0xB672, 1, 0 },    /* CPSID i, both masks clear before */
+        { 0xB671, 0, 1 },    /* CPSID f */
+        { 0xB673, 1, 1 },    /* CPSID if */
+        { 0xB662, 0, 1 },    /* CPSIE i, both set before */
+        { 0xB661, 1, 0 },    /* CPSIE f */
+        { 0xB663, 0, 0 },    /* CPSIE if */
+    };
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    for (int i = 0; i < 6; i++) {
+        priv_setup(&cpu, &nvic);
+        write_thumb16(&cpu, CODE_BASE, t[i].insn);
+        cpu.primask = cpu.faultmask = i >= 3;
+        arm_step(&cpu, 1);
+        assert_eq("CPS: PRIMASK", t[i].primask, cpu.primask);
+        assert_eq("CPS: FAULTMASK", t[i].faultmask, cpu.faultmask);
+        arm_cpu_destroy(&cpu);
+    }
+    /* An exception return clears FAULTMASK, but not one from NMI. Setting it
+     * has no effect in NMI and HardFault. */
+    static const int exc[] = { 16, EXC_NMI, EXC_HARDFAULT };
+    for (int i = 0; i < 3; i++) {
+        for (int msr = 0; msr < 2; msr++) {
+            priv_setup(&cpu, &nvic);
+            uint32_t h = exc[i] == EXC_HARDFAULT ? PRIV_HF : PRIV_IRQ;
+            if (msr) write_thumb32(&cpu, h, 0xF380, 0x8813);   /* MSR FAULTMASK, r0 */
+            else     { write_thumb16(&cpu, h, 0xB671);         /* CPSID f */
+                       write_thumb16(&cpu, h + 2, 0xBF00); }
+            write_thumb16(&cpu, h + 4, 0x4770);
+            cpu.reg[0] = 1;
+            nvic.active_exception = exc[i];
+            arm_exception_entry(&cpu, exc[i]);
+            arm_step(&cpu, msr ? 1 : 2);
+            assert_eq("FAULTMASK set in a handler", exc[i] == 16, cpu.faultmask);
+            cpu.faultmask = 1;
+            arm_step(&cpu, 1);
+            assert_eq("FAULTMASK after the return", exc[i] == EXC_NMI, cpu.faultmask);
+            arm_cpu_destroy(&cpu);
+        }
+    }
+}
+
+/* Run one instruction in unprivileged Thread mode. */
+static void unpriv_step(arm_cpu_t *cpu, uint16_t hw1, uint16_t hw2) {
+    write_thumb32(cpu, CODE_BASE, hw1, hw2);
+    cpu->reg[ARM_PC] = CODE_BASE;
+    cpu->control_ns |= 1;
+    arm_step(cpu, 1);
+}
+
+static void test_unprivileged(void) {
+    if (verbose) printf("--- Unprivileged Thread mode ---\n");
+    arm_cpu_t cpu;
+    arm_nvic_t nvic;
+    priv_setup(&cpu, &nvic);
+    write_thumb32(&cpu, CODE_BASE, 0xF380, 0x8814);      /* MSR CONTROL, r0 */
+    write_thumb32(&cpu, CODE_BASE + 4, 0xF3EF, 0x8114);  /* MRS r1, CONTROL */
+    write_thumb32(&cpu, CODE_BASE + 8, 0xF382, 0x8814);  /* MSR CONTROL, r2 */
+    cpu.reg[0] = 1;
+    cpu.reg[2] = 0;
+    assert_true("privileged after reset", arm_cpu_is_privileged(&cpu));
+    arm_step(&cpu, 3);
+    assert_eq("CONTROL.nPRIV reads back", 1, cpu.reg[1]);
+    assert_true("unprivileged code stays unprivileged", !arm_cpu_is_privileged(&cpu));
+
+    cpu.reg[0] = 0xF0000003;
+    cpu.basepri = 0x20;
+    unpriv_step(&cpu, 0xF380, 0x8810);                   /* MSR PRIMASK, r0 */
+    assert_eq("unprivileged MSR PRIMASK ignored", 0, cpu.primask);
+    unpriv_step(&cpu, 0xF380, 0x8808);                   /* MSR MSP, r0 */
+    assert_eq("unprivileged MSR MSP ignored", PRIV_SP, cpu.reg[ARM_SP]);
+    unpriv_step(&cpu, 0xB673, 0xBF00);                   /* CPSID if */
+    assert_eq("unprivileged CPSID ignored", 0, cpu.primask | cpu.faultmask);
+    cpu.primask = 1;
+    unpriv_step(&cpu, 0xB662, 0xBF00);                   /* CPSIE i */
+    assert_eq("unprivileged CPSIE ignored", 1, cpu.primask);
+    cpu.primask = 0;
+    unpriv_step(&cpu, 0xF380, 0x8800);                   /* MSR APSR, r0 */
+    assert_eq("unprivileged MSR APSR works", 0xF, cpu.xpsr >> 28);
+    cpu.reg[3] = 0xAA;
+    unpriv_step(&cpu, 0xF3EF, 0x8308);                   /* MRS r3, MSP */
+    assert_eq("unprivileged MRS MSP reads zero", 0, cpu.reg[3]);
+    cpu.reg[3] = 0xAA;
+    unpriv_step(&cpu, 0xF3EF, 0x8311);                   /* MRS r3, BASEPRI */
+    assert_eq("unprivileged MRS BASEPRI reads zero", 0, cpu.reg[3]);
+    cpu.basepri = 0;
+
+    /* Memory is not affected, the system registers are. */
+    cpu.reg[1] = 0x20000100;
+    cpu.reg[0] = 0x1234;
+    unpriv_step(&cpu, 0x6008, 0xBF00);                   /* STR r0, [r1] */
+    assert_eq("unprivileged store to SRAM", 0x1234, arm_read32(&cpu, 0x20000100));
+    static const struct { const char *name; uint16_t insn; uint32_t addr; } bad[] = {
+        { "unprivileged LDR from the SCB", 0x6808, 0xE000ED00 },
+        { "unprivileged STR to the SCB",   0x6008, 0xE000ED08 },
+        { "unprivileged LDRB from the NVIC", 0x7808, 0xE000E400 },
+        { "unprivileged LDM from SysTick", 0xC909, 0xE000E010 },  /* LDM r1!, {r0, r3} */
+        { "unprivileged STR to STIR",      0x6008, 0xE000EF00 },
+    };
+    for (int i = 0; i < 5; i++) {
+        uint32_t vtor = cpu.vtor;
+        cpu.cfsr = 0;
+        cpu.reg[0] = 0xDEADBEEF;
+        cpu.reg[1] = bad[i].addr;
+        unpriv_step(&cpu, bad[i].insn, 0xBF00);
+        assert_eq(bad[i].name, PRIV_BF, cpu.reg[ARM_PC]);
+        assert_eq("... CFSR", 0x8200, cpu.cfsr);
+        assert_eq("... BFAR", bad[i].addr, cpu.bfar);
+        assert_eq("... stacked PC", CODE_BASE, arm_read32(&cpu, cpu.reg[ARM_SP] + 24));
+        assert_eq("... registers unchanged", bad[i].addr, cpu.reg[1]);
+        assert_eq("... destination unchanged", 0xDEADBEEF, cpu.reg[0]);
+        assert_eq("... register not written", vtor, cpu.vtor);
+        assert_true("... the handler is privileged", arm_cpu_is_privileged(&cpu));
+        assert_true("... and its accesses unchecked", !cpu.access_checked);
+        arm_step(&cpu, 1);
+        assert_true("... unprivileged after the return",
+                    cpu.reg[ARM_PC] == CODE_BASE && !arm_cpu_is_privileged(&cpu));
+    }
+    cpu.cfsr = 0;
+    nvic.ccr |= 2;                                       /* USERSETMPEND */
+    unpriv_step(&cpu, 0x6008, 0xBF00);
+    assert_eq("STIR allowed by USERSETMPEND", 0, cpu.cfsr);
+    cpu.reg[1] = 0xE0000000;
+    unpriv_step(&cpu, 0x6808, 0xBF00);
+    assert_eq("the ITM page is not privileged", 0, cpu.cfsr);
+
+    /* From outside the core (GDB, DMA) nothing is refused. */
+    assert_eq("external read of the SCB", nvic.cpuid, arm_read32(&cpu, 0xE000ED00));
+    arm_step(&cpu, 1);
+    assert_eq("... without a fault", 0, cpu.cfsr);
+
+    /* A system reset gives privileged code again. */
+    arm_cpu_reset(&cpu);
+    assert_true("privileged after a system reset",
+                arm_cpu_is_privileged(&cpu) && !cpu.access_checked);
+    arm_cpu_destroy(&cpu);
+
+    /* arm_step() refreshes the check when it starts, so the changes that
+     * must take effect inside one call are tested in one call. */
+    for (int how = 0; how < 2; how++) {
+        priv_setup(&cpu, &nvic);
+        cpu.reg[1] = 0xE000ED00;
+        if (how == 0) {                                  /* MSR CONTROL, then the load */
+            cpu.reg[0] = 1;
+            write_thumb32(&cpu, CODE_BASE, 0xF380, 0x8814);
+            write_thumb16(&cpu, CODE_BASE + 4, 0x6808);
+        } else {                                         /* SVC, return, then the load */
+            cpu.control_ns = 1;
+            write_thumb16(&cpu, CODE_BASE, 0xDF00);
+            write_thumb16(&cpu, CODE_BASE + 2, 0x6808);
+        }
+        arm_step(&cpu, how == 0 ? 2 : 3);
+        assert_eq(how == 0 ? "checked right after MSR CONTROL"
+                           : "checked right after an exception return",
+                  PRIV_BF, cpu.reg[ARM_PC]);
+        arm_cpu_destroy(&cpu);
+    }
+
+    /* No compiled block runs while unprivileged, and the result is the same. */
+    for (int unpriv = 0; unpriv < 2; unpriv++) {
+        priv_setup(&cpu, &nvic);
+        write_thumb16(&cpu, CODE_BASE, 0x3001);          /* ADDS r0, #1 */
+        write_thumb16(&cpu, CODE_BASE + 2, 0x3102);      /* ADDS r1, #2 */
+        write_thumb16(&cpu, CODE_BASE + 4, 0xE7FC);      /* B CODE_BASE */
+        cpu.reg[0] = cpu.reg[1] = 0;
+        cpu.control_ns = (uint32_t)unpriv;
+        cpu.cycle_limit = INT64_MAX;
+        for (int i = 0; i < 1000; i++)                   /* blocks are counted per call */
+            arm_step(&cpu, 3);
+        assert_eq("loop result", 1000, cpu.reg[0]);
+        assert_eq("loop result, second register", 2000, cpu.reg[1]);
+        if (cpu.jit_cache_size)
+            assert_eq(unpriv ? "unprivileged: interpreted" : "privileged: compiled",
+                      !unpriv, cpu.jit_blocks_run > 0);
+        arm_cpu_destroy(&cpu);
+    }
+}
+
 int run_arm_correctness_tests(int v) {
     printf("=== ARM Cortex-M3/M4 Correctness Tests ===\n\n");
     passed = 0;
@@ -4194,6 +4485,9 @@ int run_arm_correctness_tests(int v) {
     test_vfp_double();
     test_ldrd_strd();
     test_exception_return_align();
+    test_svc();
+    test_exception_masks();
+    test_unprivileged();
     test_ldmdb();
     test_bit_field_ops();
     test_ldaex_stlex();

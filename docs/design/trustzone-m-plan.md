@@ -180,7 +180,7 @@ built `BOARD=nrf54l15/dk` so one binary runs on csim and the DK.
 - **[DONE]** Phase 0 — security state + banked register storage.
 - **[DONE]** Phase 1 engine — `arm_security_attr()` SAU/IDAU attribution (+14 tests).
 - **[DONE] Step 1** — memory-mapped SAU registers (`0xE000EDD0`), Secure-only RAZ/WI.
-- **[DONE] Step 2** — hot-path enforcement + SecureFault recording (`arm_tz_blocks`).
+- **[DONE] Step 2** — hot-path enforcement + SecureFault recording (`arm_access_blocks`, then called `arm_tz_blocks`).
 - **[DONE] Step 3** — transition instructions: TT (3a) + SG/BXNS with SP-bank swap
   (3b). BLXNS + FNC_RETURN full form deferred (needs the exception stacking).
 - **[DONE] Step 4 (core)** — secure exception entry/return: bank by security
@@ -291,7 +291,7 @@ nothing was ever refused. Now:
   bus-side permission check (or with the security extension enabled) each
   instruction records its start PC and invalidates the last snapshot, two
   stores; the copy is made when a refusal is recorded — by the attribution
-  unit in `arm_tz_blocks()`, by the bus check in `io_lookup()` — or before
+  unit in `arm_access_blocks()`, by the bus check in `io_lookup()` — or before
   the first beat of a multi-register load (LDM, POP, LDRD, LDREXD), whose
   earlier beats write registers — unless none of its beats can be refused
   (the core is not Non-secure and every beat is in SRAM or flash), so the

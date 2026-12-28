@@ -1,6 +1,6 @@
 # An MPU for the Cortex-M cores
 
-**Status: proposed, 2026-12-28. Nothing is implemented.**
+**Status: step 1 is done, 2026-12-28. The MPU itself is not there yet.**
 
 **Goal:** firmware that uses the memory protection unit (MPU) should fault in
 Cooja-NG where it would fault on the chip. Today the MPU registers read as
@@ -22,7 +22,7 @@ Zephyr and RIOT gain as well. Their bundled images already program the MPU.
   (`tools/check-baseline.sh`).
 - **The JIT and the interpreter give the same result**, with the MPU on or off.
 
-## What is there today
+## What was there before
 
 | Part | State |
 |---|---|
@@ -47,8 +47,11 @@ in the region check itself.
 `!tz_enabled || secure`. Replace that condition with one field:
 
 ```c
-access_checked = (tz_enabled && !secure) || mpu_on;
+access_checked = (tz_enabled && !secure) || unprivileged || mpu_on;
 ```
+
+The first two are done (`arm_access_blocks()`, `arm_update_access_checks()`);
+`mpu_on` comes with step 2.
 
 The helper then calls the TrustZone check, the MPU check or both. Four places
 use the flag:
@@ -158,7 +161,8 @@ compiled access, so it is left out until a real workload needs it.
 Each step is a change of its own, with tests, and passes the baseline check.
 
 1. **Faults and privilege.** `SVC`, `CONTROL.nPRIV`, and the shared code for
-   taking a fault. Useful without the MPU.
+   taking a fault. Useful without the MPU. **Done**, with `CPSID f`, which
+   changed the wrong mask. See *Results of step 1*.
 2. **MPU for ARMv7-M.** The flag, the registers, data and fetch checks. Gate:
    `arm-bench` against main, one benchmark at a time, with clang and gcc.
 3. **Faults while stacking.**
@@ -184,12 +188,37 @@ Each step is a change of its own, with tests, and passes the baseline check.
   turn the MPU on today without effect. If one of them now faults, find out
   whether the firmware or the model is wrong before changing either.
 
-## Decisions to make
+## Results of step 1
 
-1. **On by default?** Recommended: yes, since the chip has it. Add
+- The output is identical to main: `check-baseline.sh`, and ten more runs with
+  Zephyr, RIOT, OpenThread and Contiki-NG images.
+- Contiki-NG firmware that becomes unprivileged and then reads a system
+  register faults at that instruction, reboots and reports it (CC2538 and
+  nRF52840).
+- `arm-bench` against main, best of six (Apple silicon):
+
+  | | clang | gcc 16 |
+  |---|---:|---:|
+  | firmware benchmarks | -0.4 % | +1 % to +3 % |
+  | synthetic benchmarks | -4 % to +1 % | 0 % to +7 % (`thumb2-dp`) |
+
+  With the JIT off, `branch` is 5 % slower with clang; the firmware benchmarks
+  are not.
+- Two details in the interpreter loop decided the speed, and step 2 must keep
+  them. Testing one combined flag at the start of every instruction instead of
+  the separate fields cost up to 5 %, and calling a function from the `SVC` case slowed
+  the conditional branches next to it. The shared check of the data accesses
+  cost nothing that could be measured.
+- Not modelled: lockup. A fault inside HardFault enters HardFault again.
+
+## Decisions
+
+All three were accepted as recommended.
+
+1. **On by default?** Yes, since the chip has it. Add
    `CSIM_ARM_MPU=0` to turn it off, as `CSIM_ARM_JIT=0` does for the JIT, to
    find out quickly whether the MPU causes a difference.
-2. **Interpreter only while the MPU is on?** Recommended: yes, for the first
+2. **Interpreter only while the MPU is on?** Yes, for the first
    version, given the numbers above.
-3. **CC2538 watchdog in this work?** Recommended: yes, as a separate change
+3. **CC2538 watchdog in this work?** Yes, as a separate change
    before step 5.

@@ -565,11 +565,11 @@ bool arm_idle_prove(arm_cpu_t *cpu) {
     arm_idle_state_t *s = &cpu->idle;
     if (!s->enabled || s->state != ARM_IDLE_OFF || !s->proof) return false;
     /* Outside what the proof covers: run unskipped.  The security
-     * extension and the bus-side permission check keep per-instruction
+     * extension, unprivileged code and the bus-side permission check keep per-instruction
      * fault state; a co-processor shares the bus; a debugger or a PC hook
      * watches every instruction; the JIT's verify and batch modes change
      * how the dispatcher steps.  These do not go away: look again rarely. */
-    if (cpu->tz_enabled || cpu->io_access_check || cpu->coproc ||
+    if (cpu->tz_enabled || cpu->access_checked || cpu->io_access_check || cpu->coproc ||
         cpu->gdb_stub || cpu->dbg_count > 0 || cpu->pc_callback ||
         cpu->cpu_freq_hz == 0 || cpu->jit_verify ||
         (cpu->jit_cache_size && arm_jit_batch_size() > 0) || idle_debug_env()) {

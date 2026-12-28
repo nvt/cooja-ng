@@ -102,6 +102,14 @@ struct arm_config;
 typedef struct arm_config arm_config_t;
 
 /* --- CPU state --- */
+/* A fault, or an SVC, recorded by the instruction being executed
+ * (arm_cpu_t.insn_fault). */
+enum {
+    ARM_INSN_FAULT_NONE = 0,
+    ARM_INSN_FAULT_BUS,     /* refused data access: undone, BusFault */
+    ARM_INSN_FAULT_SVC,     /* SVC: taken after the instruction */
+};
+
 typedef struct arm_cpu {
     /* Hot path — keep together for cache locality */
     uint32_t  reg[16];            /* R0-R15 */
@@ -116,6 +124,14 @@ typedef struct arm_cpu {
 
     /* IT block state (ITSTATE byte: bits[7:4]=condition, bits[3:0]=mask) */
     uint8_t   it_state;
+
+    /* Can this core's own data accesses be refused because of the state it
+     * is in: Non-secure (the attribution unit), or unprivileged (the system
+     * registers)? One flag for all of them, so that the mem_* helpers test
+     * one field. Derived: arm_update_access_checks() sets it wherever the
+     * state changes. While it is set no compiled block runs, since the
+     * JIT's inline SRAM path has no check. */
+    bool      access_checked;
 
     /* PRIMASK, FAULTMASK, BASEPRI */
     uint32_t  primask;
@@ -279,7 +295,7 @@ typedef struct arm_cpu {
      * returns without patching the frame re-executes it. Taken into the
      * Secure world unless AIRCR.BFHFNMINS routes it Non-secure.
      *
-     * bus_fault_pending is armed by io_lookup and cleared at the start of
+     * insn_fault is armed by io_lookup and cleared at the start of
      * every interpreted instruction, so only a refusal issued by the
      * instruction itself is taken: a refused access by another bus master
      * (the FLPR co-stepped between slices, the GDB stub, a DMA engine in an
@@ -290,7 +306,7 @@ typedef struct arm_cpu {
     uint32_t  bfar;
     uint32_t  mmfar_ns;              /* MMFAR is banked; the Secure bank is bfar */
     uint32_t  bus_fault_addr;        /* address of the refused transaction */
-    bool      bus_fault_pending;
+    uint8_t   insn_fault;            /* ARM_INSN_FAULT_*: taken at the end of the instruction */
     bool      insn_snap_valid;       /* insn_snap holds this instruction's start state */
     /* Pre-instruction register state, so a precise BusFault or an AUVIOL
      * SecureFault can undo the instruction. Taken lazily: while a bus-side
@@ -371,10 +387,10 @@ typedef struct arm_cpu {
     bool      secure_fault_undo;     /* it is a refused data access (AUVIOL):
                                         precise, the instruction is undone
                                         from insn_snap before entry. Unlike
-                                        bus_fault_pending it needs no clear
+                                        insn_fault it needs no clear
                                         at instruction start: only the
                                         interpreter's inline mem_* helpers
-                                        reach arm_tz_blocks(), so it is set
+                                        reach arm_access_blocks(), so it is set
                                         and consumed inside one instruction
                                         (the public arm_read32/arm_write32
                                         the FLPR, the GDB stub and exception
@@ -582,8 +598,14 @@ void arm_vfp_store(arm_cpu_t *cpu, int sd, uint32_t addr, int n, bool fpscr);
  * does not cover (the FP registers) while it is. */
 uint32_t arm_insn_read32(arm_cpu_t *cpu, uint32_t addr);
 void     arm_insn_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val);
+/* Recompute access_checked. Call after any change of the
+ * security state, CONTROL.nPRIV or the mode (Thread/Handler). arm_step()
+ * calls it as well, for state set from outside. */
+void arm_update_access_checks(arm_cpu_t *cpu);
+/* Handler mode is always privileged; Thread mode unless CONTROL.nPRIV. */
+bool arm_cpu_is_privileged(const arm_cpu_t *cpu);
 static inline bool arm_insn_refused(const arm_cpu_t *cpu) {
-    return cpu->bus_fault_pending || cpu->secure_fault_pending;
+    return cpu->insn_fault || cpu->secure_fault_pending;
 }
 
 void arm_register_io(arm_cpu_t *cpu, uint32_t base, uint32_t size,

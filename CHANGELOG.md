@@ -7,7 +7,18 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
 
 ## [Unreleased]
 
+### Added
+- ARM: `SVC` raises SVCall, or a HardFault when its priority does not allow
+  it. It did nothing before.
+- ARM: unprivileged code. `CONTROL.nPRIV` is kept on every core. While it is
+  set, Thread mode cannot change the exception masks, the stack pointers or
+  `CONTROL`, and an access to the system registers gives a precise BusFault.
+  These are the first steps towards an MPU
+  ([`docs/design/mpu-plan.md`](docs/design/mpu-plan.md)).
+
 ### Fixed
+- ARM: `CPSID f` and `CPSIE f` change FAULTMASK. They changed PRIMASK. An
+  exception return now clears FAULTMASK, except from NMI.
 - **A receiver exactly at the UDGM range now receives.**  The medium's
   neighbour lists, reach test and reception probability counted a node at
   exactly `tx_range` as in range, but the byte filter for bytes outside a

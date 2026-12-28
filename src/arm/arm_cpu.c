@@ -189,9 +189,9 @@ static inline arm_io_region_t *io_lookup(arm_cpu_t *cpu, uint32_t *addr,
             !cpu->io_access_check(cpu->io_access_user, a, is_write)) {
             cpu->io_blocked = true;
             arm_insn_snapshot(cpu);
-            if (!cpu->bus_fault_pending)
+            if (cpu->insn_fault != ARM_INSN_FAULT_BUS)
                 cpu->bus_fault_addr = a;
-            cpu->bus_fault_pending = true;
+            cpu->insn_fault = ARM_INSN_FAULT_BUS;
             return NULL;
         }
         if (ns) { a |= 0x10000000u; *addr = a; }
@@ -272,7 +272,7 @@ uint32_t arm_read32(arm_cpu_t *cpu, uint32_t addr) {
 /* Precise-fault snapshot, taken lazily. The interpreter stores the start
  * PC in insn_snap.reg[15] and clears insn_snap_valid at every instruction
  * (two stores); the rest is copied when a refusal is recorded — by the
- * attribution unit in arm_tz_blocks(), by the bus check in io_lookup().
+ * attribution unit in arm_access_blocks(), by the bus check in io_lookup().
  * PC has been advanced by then, hence the eager copy of it; nothing else
  * has changed, because every load/store form issues its accesses before
  * writing a register (PUSH, LDR with writeback and VLDM/VSTM were
@@ -290,7 +290,7 @@ uint32_t arm_read32(arm_cpu_t *cpu, uint32_t addr) {
  * once every beat has been accepted, so a refused one leaves them as they
  * were.
  *
- * Out of line: called from arm_tz_blocks, which is inlined into the six
+ * Out of line: called from arm_access_blocks, which is inlined into the six
  * mem_* helpers at hundreds of sites. */
 static void __attribute__((noinline)) arm_insn_snapshot_slow(arm_cpu_t *cpu) {
     memcpy(cpu->insn_snap.reg, cpu->reg, sizeof(uint32_t) * ARM_PC);
@@ -304,8 +304,8 @@ static inline void arm_insn_snapshot(arm_cpu_t *cpu) {
 }
 
 /* Can an access by this core be refused at all: a bus-side permission
- * check installed, or the security extension's attribution unit? The
- * interpreter keeps the snapshot state only then.
+ * check installed, the security extension's attribution unit, or
+ * unprivileged code? The interpreter keeps the snapshot state only then.
  *
  * Code layout. arm_step_interpreter is one large function, and the
  * compiler's placement of its cold fault paths moves the hot dispatch
@@ -317,7 +317,8 @@ static inline void arm_insn_snapshot(arm_cpu_t *cpu) {
  * layout automatically: vet any edit of the interpreter loop with
  * arm-bench against the base, per compiler and host. */
 #define ARM_PRECISE_FAULTS(cpu) \
-    ((cpu)->io_access_check != NULL || (cpu)->tz_enabled)
+    ((cpu)->io_access_check != NULL || (cpu)->tz_enabled || \
+     (cpu)->access_checked)
 
 /* [addr, addr + len) lies within [base, end), without wrapping. */
 static inline bool arm_span_in(uint32_t addr, uint32_t len,
@@ -333,7 +334,7 @@ static inline bool arm_span_in(uint32_t addr, uint32_t len,
 static inline void arm_insn_snapshot_multi(arm_cpu_t *cpu, uint32_t addr,
                                            uint32_t len) {
     if (__builtin_expect(!ARM_PRECISE_FAULTS(cpu), 1)) return;
-    if (!(cpu->tz_enabled && !cpu->secure) &&
+    if (!cpu->access_checked &&
         (arm_span_in(addr, len, cpu->sram_base, cpu->sram_end) ||
          arm_span_in(addr, len, cpu->flash_base, cpu->flash_end)))
         return;
@@ -383,26 +384,68 @@ static inline void arm_insn_undo(arm_cpu_t *cpu) {
     cpu->it_state = cpu->insn_snap.it_state;
 }
 
-/* TrustZone-M data-access enforcement gate. The common case — no security
- * extension, or executing Secure — is a single predicted-true branch with no
- * added cost. When a Non-secure access is refused by the attribution unit it
- * records a SecureFault and returns true; the caller then suppresses the
- * access (read yields 0, write is dropped) until the secure exception model
- * (Step 4) takes the pending fault. Dormant until Non-secure execution exists
- * (Step 3), so it changes no current behaviour. */
-static inline bool arm_tz_blocks(arm_cpu_t *cpu, uint32_t addr) {
-    if (__builtin_expect(!cpu->tz_enabled || cpu->secure, 1))
+/* The CONTROL bank in use. Without the security extension there is one, kept
+ * in control_ns like the stack limits. */
+static inline uint32_t *arm_control(arm_cpu_t *cpu) {
+    return cpu->tz_enabled && cpu->secure ? &cpu->control_s : &cpu->control_ns;
+}
+
+bool __attribute__((noinline)) arm_cpu_is_privileged(const arm_cpu_t *cpu) {
+    uint32_t control = cpu->tz_enabled && cpu->secure ? cpu->control_s : cpu->control_ns;
+    return (cpu->xpsr & 0x1FFu) != 0 || (control & 1u) == 0;
+}
+
+void __attribute__((noinline)) arm_update_access_checks(arm_cpu_t *cpu) {
+    cpu->access_checked = (cpu->tz_enabled && !cpu->secure) ||
+                          !arm_cpu_is_privileged(cpu);
+}
+
+/* The system registers (Private Peripheral Bus) are for privileged code: an
+ * unprivileged access gives a BusFault. Two exceptions: the ITM's page,
+ * which unprivileged code may use, and STIR while CCR.USERSETMPEND is set. */
+static bool arm_ppb_refuses(const arm_cpu_t *cpu, uint32_t addr) {
+    if ((addr & 0xFFF00000u) != 0xE0000000u || (addr & ~0xFFFu) == 0xE0000000u)
         return false;
-    if (arm_mem_access_permitted(cpu, addr))
+    if (arm_cpu_is_privileged(cpu)) return false;
+    if ((addr & ~3u) == 0xE000EF00u && cpu->nvic &&
+        (((const arm_nvic_t *)cpu->nvic)->ccr & 2u))
         return false;
-    arm_insn_snapshot(cpu);
-    arm_record_secure_fault(cpu, addr);
     return true;
+}
+
+/* Out of line: arm_access_blocks is inlined into the six mem_* helpers at
+ * hundreds of sites. */
+static bool __attribute__((noinline)) arm_access_blocks_slow(arm_cpu_t *cpu,
+                                                             uint32_t addr) {
+    if (cpu->tz_enabled && !cpu->secure && !arm_mem_access_permitted(cpu, addr)) {
+        arm_insn_snapshot(cpu);
+        arm_record_secure_fault(cpu, addr);
+        return true;
+    }
+    if (arm_ppb_refuses(cpu, addr)) {
+        arm_insn_snapshot(cpu);
+        if (cpu->insn_fault != ARM_INSN_FAULT_BUS)
+            cpu->bus_fault_addr = addr;
+        cpu->insn_fault = ARM_INSN_FAULT_BUS;
+        return true;
+    }
+    return false;
+}
+
+/* The gate for the core's own data accesses. The common case, a core whose
+ * state cannot refuse anything, is one predicted branch. A refused access
+ * records its fault and returns true; the caller then suppresses the access
+ * (a read yields 0, a write is dropped), and the fault is taken at the end
+ * of the instruction. */
+static inline bool arm_access_blocks(arm_cpu_t *cpu, uint32_t addr) {
+    if (__builtin_expect(!cpu->access_checked, 1))
+        return false;
+    return arm_access_blocks_slow(cpu, addr);
 }
 
 static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
     addr &= ~3u;
-    if (arm_tz_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         return (uint32_t)cpu->sram[off] | ((uint32_t)cpu->sram[off+1]<<8) |
@@ -418,7 +461,7 @@ static inline uint32_t mem_read32(arm_cpu_t *cpu, uint32_t addr) {
 
 static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
     addr &= ~1u;
-    if (arm_tz_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         return cpu->sram[off] | (cpu->sram[off+1]<<8);
@@ -431,7 +474,7 @@ static inline uint16_t mem_read16(arm_cpu_t *cpu, uint32_t addr) {
 }
 
 static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
-    if (arm_tz_blocks(cpu, addr)) return 0;
+    if (arm_access_blocks(cpu, addr)) return 0;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1))
         return cpu->sram[addr - cpu->sram_base];
     if (addr >= cpu->flash_base && addr < cpu->flash_end)
@@ -441,7 +484,7 @@ static inline uint8_t mem_read8(arm_cpu_t *cpu, uint32_t addr) {
 
 static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
     addr &= ~3u;
-    if (arm_tz_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         cpu->sram[off]   = val & 0xFF;
@@ -455,7 +498,7 @@ static inline void mem_write32(arm_cpu_t *cpu, uint32_t addr, uint32_t val) {
 
 static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
     addr &= ~1u;
-    if (arm_tz_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         uint32_t off = addr - cpu->sram_base;
         cpu->sram[off]   = val & 0xFF;
@@ -466,7 +509,7 @@ static inline void mem_write16(arm_cpu_t *cpu, uint32_t addr, uint16_t val) {
 }
 
 static inline void mem_write8(arm_cpu_t *cpu, uint32_t addr, uint8_t val) {
-    if (arm_tz_blocks(cpu, addr)) return;
+    if (arm_access_blocks(cpu, addr)) return;
     if (__builtin_expect(addr >= cpu->sram_base && addr < cpu->sram_end, 1)) {
         cpu->sram[addr - cpu->sram_base] = val;
         return;
@@ -957,7 +1000,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->secure_fault_undo = false;
     cpu->cfsr = cpu->hfsr = cpu->bfar = cpu->mmfar_ns = 0;
     cpu->bus_fault_addr = 0;
-    cpu->bus_fault_pending = false;
+    cpu->insn_fault = ARM_INSN_FAULT_NONE;
     cpu->insn_snap_valid = false;
     cpu->exc_crossed_domain = false;
     cpu->exc_bg_secure = false;
@@ -968,6 +1011,7 @@ void arm_cpu_reset(arm_cpu_t *cpu) {
     cpu->tz_sg_count = 0;
     cpu->tz_bxns_count = 0;
     cpu->tz_secexc_count = 0;
+    arm_update_access_checks(cpu);
 }
 
 void arm_stop(arm_cpu_t *cpu) {
@@ -1151,6 +1195,7 @@ static void arm_switch_security_state(arm_cpu_t *cpu, bool to_secure) {
     arm_tz_save_sp_bank(cpu, cpu->secure);
     cpu->secure = to_secure;
     arm_tz_load_sp_bank(cpu, to_secure);
+    arm_update_access_checks(cpu);
 }
 
 /* ARMv8-M FNC_RETURN (0xFExxxxxx): return from a Non-secure callee to the
@@ -1302,6 +1347,7 @@ void arm_exception_entry(arm_cpu_t *cpu, int exception_num) {
      * selection correctly resolves to MSP. */
     cpu->xpsr = (cpu->xpsr & ~0x1FFu) | (exception_num & 0x1FF);
     cpu->xpsr |= (1u << 24); /* Thumb bit */
+    arm_update_access_checks(cpu);   /* Handler mode is privileged */
 
     /* ARMv8-M: if the handler runs in the other security state, bank across
      * (the frame was stacked on the background stack above) and fetch from
@@ -1348,6 +1394,9 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
         arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
         return;
     }
+    /* The return clears FAULTMASK, except from NMI. */
+    if ((cpu->xpsr & 0x1FFu) != EXC_NMI) cpu->faultmask = 0;
+
     /* ARMv8-M: return to the background security state first, as the frame
      * lives on that state's stack. Must precede the MSP sync below so the
      * active SP is the background frame's, not the handler's. */
@@ -1398,6 +1447,8 @@ static void exception_return(arm_cpu_t *cpu, uint32_t exc_return) {
         if (ret_psp) cpu->psp = newsp; else cpu->msp = newsp;
         cpu->reg[ARM_SP] = newsp;   /* active SP for the returned-to thread */
     }
+
+    arm_update_access_checks(cpu);
 
     /* Restore active exception from the IPSR of the state we're returning to */
     if (cpu->nvic) {
@@ -2001,6 +2052,64 @@ static void __attribute__((noinline)) arm_vlstm_vlldm(arm_cpu_t *cpu, uint16_t h
         arm_vfp_load(cpu, 0, base, 16, true);
 }
 
+/* FAULTMASK raises the execution priority to that of HardFault. Setting it is
+ * ignored where the priority is that high already (HardFault, NMI). */
+static void __attribute__((noinline, cold)) arm_set_faultmask(arm_cpu_t *cpu) {
+    arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
+    if (!nv || arm_nvic_execution_priority(nv) > -1)
+        cpu->faultmask = 1;
+}
+
+/* Enter a fault or SVCall, or HardFault (HFSR.FORCED) in its place: while the
+ * fault is not enabled in SHCSR (enable; 0 for SVCall, which always is), or when its priority cannot
+ * preempt the current execution priority (an active handler at the same or a
+ * higher priority, BASEPRI, PRIMASK, FAULTMASK). AIRCR.PRIS is not modelled,
+ * nor is lockup: a fault inside HardFault enters HardFault again. */
+static void arm_take_fault(arm_cpu_t *cpu, int exc, uint32_t enable) {
+    arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
+    if (nv && ((enable && !(nv->shcsr & enable)) ||
+               arm_nvic_get_priority(nv, exc) >= arm_nvic_execution_priority(nv))) {
+        exc = EXC_HARDFAULT;
+        cpu->hfsr |= ARM_HFSR_FORCED;
+    }
+    arm_exception_entry(cpu, exc);
+    /* The fault handler is active: an interrupt pended by the same
+     * transaction (the security unit's) is taken by the check that follows
+     * only if it can preempt the handler; at equal priority it waits, as on
+     * hardware. */
+    if (nv) nv->active_exception = exc;
+}
+
+/* Take the fault recorded by the instruction that just ended.
+ *
+ * A refused access is a precise BusFault. The instruction is undone:
+ * registers, flags and ITSTATE return to what they were before it, so the
+ * frame names the faulting instruction and a refused load leaves its
+ * destination untouched (measured on an nRF54L15). A handler that returns
+ * without patching the stacked PC re-executes it, as on silicon.
+ *
+ * An SVC is not undone: its frame names the next instruction. It is taken here,
+ * after the IT state has advanced. One that cannot preempt (PRIMASK,
+ * FAULTMASK, BASEPRI, or a handler of the same or a higher priority) is a
+ * HardFault. */
+static void __attribute__((noinline, cold)) arm_take_insn_fault(arm_cpu_t *cpu) {
+    int fault = cpu->insn_fault;
+    cpu->insn_fault = ARM_INSN_FAULT_NONE;
+    if (__builtin_expect(cpu->idle.state == ARM_IDLE_DRY, 0)) {
+        /* The dry run shares the real core's NVIC: leave it alone. */
+        arm_idle_dry_fail(cpu, ARM_IDLE_WHY_EXCEPTION);
+        return;
+    }
+    if (fault == ARM_INSN_FAULT_SVC) {
+        arm_take_fault(cpu, EXC_SVCALL, 0);
+        return;
+    }
+    arm_insn_undo(cpu);
+    cpu->cfsr |= ARM_CFSR_PRECISERR | ARM_CFSR_BFARVALID;
+    cpu->bfar = cpu->bus_fault_addr;
+    arm_take_fault(cpu, EXC_BUSFAULT, ARM_SHCSR_BUSFAULTENA);
+}
+
 static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
     int remaining = count;
 
@@ -2188,7 +2297,7 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
         if (__builtin_expect(ARM_PRECISE_FAULTS(cpu), 0)) {
             cpu->insn_snap.reg[ARM_PC] = pc;
             cpu->insn_snap_valid = false;
-            cpu->bus_fault_pending = false;
+            cpu->insn_fault = ARM_INSN_FAULT_NONE;
 #ifdef DEBUG
             memcpy(cpu->insn_snap_eager.reg, cpu->reg,
                    sizeof(cpu->insn_snap_eager.reg));
@@ -3010,11 +3119,14 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                     cpu->cycles += count_regs;
                     break;
                 }
-                case 0x6: { /* CPS (CPSIE/CPSID) */
+                case 0x6: { /* CPS (CPSIE/CPSID): bit 1 = i (PRIMASK), bit 0 = f (FAULTMASK) */
+                    if (!arm_cpu_is_privileged(cpu)) break;   /* ignored */
                     if (hw1 & (1 << 4)) {
-                        cpu->primask = 1; /* CPSID i */
+                        if (hw1 & 2) cpu->primask = 1;
+                        if (hw1 & 1) arm_set_faultmask(cpu);
                     } else {
-                        cpu->primask = 0; /* CPSIE i */
+                        if (hw1 & 2) cpu->primask = 0;
+                        if (hw1 & 1) cpu->faultmask = 0;
                         /* Re-evaluate any IRQs that pended while PRIMASK was 1.
                          * Without this, an IRQ that pends during a critical
                          * section is deferred until the next set_pending call
@@ -3156,7 +3268,9 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                 /* UDF (undefined) - treat as NOP */
             } else if (cond == 0xF) {
                 /* SVC */
-                /* SVC #imm8 - typically not used in Contiki-NG, treat as NOP */
+                /* SVC, taken at the end (arm_take_insn_fault). Only a store
+                 * here: a call slowed the conditional branches. */
+                cpu->insn_fault = ARM_INSN_FAULT_SVC;
             } else {
                 int8_t imm8 = (int8_t)(hw1 & 0xFF);
                 if (condition_passed(cpu, cond))
@@ -3827,6 +3941,13 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                         /* MRS */
                         int rd = (hw2 >> 8) & 0xF;
                         int sysm = hw2 & 0xFF;
+                        /* Unprivileged code reads the xPSR and CONTROL; the
+                         * stack pointers, their limits and the exception
+                         * masks read as zero. */
+                        if (sysm >= 8 && sysm != 20 && !arm_cpu_is_privileged(cpu)) {
+                            cpu->reg[rd] = 0;
+                            goto insn_done;
+                        }
                         switch (sysm) {
                             case 0: cpu->reg[rd] = cpu->xpsr; break;       /* APSR */
                             case 1: cpu->reg[rd] = cpu->xpsr & 0x1FF; break; /* IAPSR */
@@ -3849,10 +3970,8 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                             case 17: cpu->reg[rd] = cpu->basepri; break;
                             case 19: cpu->reg[rd] = cpu->faultmask; break;
                             case 20: /* CONTROL: SPSEL live; other bits from the bank */
-                                cpu->reg[rd] = cpu->tz_enabled
-                                    ? (((cpu->secure ? cpu->control_s : cpu->control_ns) & ~2u)
-                                       | (cpu->use_psp ? 2u : 0u))
-                                    : (cpu->use_psp ? 2u : 0u);
+                                cpu->reg[rd] = (*arm_control(cpu) & ~2u) |
+                                               (cpu->use_psp ? 2u : 0u);
                                 break;
                             case 0x0A: cpu->reg[rd] = cpu->tz_enabled && cpu->secure
                                        ? cpu->msplim_s : cpu->msplim_ns; break; /* MSPLIM */
@@ -3882,6 +4001,9 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                         int rn = hw1 & 0xF;
                         int sysm = hw2 & 0xFF;
                         uint32_t val = cpu->reg[rn];
+                        /* Unprivileged code can write the APSR only. */
+                        if (sysm >= 8 && !arm_cpu_is_privileged(cpu))
+                            goto insn_done;
                         switch (sysm) {
                             case 0: /* APSR */
                                 cpu->xpsr = (cpu->xpsr & 0x0FFFFFFF) | (val & 0xF0000000);
@@ -3917,7 +4039,9 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                                      (val & 0xFFu) < cpu->basepri))
                                     cpu->basepri = val & 0xFF;
                                 break;
-                            case 19: cpu->faultmask = val & 1;
+                            case 19:
+                                if (val & 1) arm_set_faultmask(cpu);
+                                else         cpu->faultmask = 0;
                                 if (cpu->faultmask == 0 && cpu->nvic &&
                                     ((arm_nvic_t *)cpu->nvic)->has_pending)
                                     arm_nvic_check_pending((arm_nvic_t *)cpu->nvic);
@@ -3934,10 +4058,16 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
                                                    cpu->reg[ARM_SP] = cpu->msp; }
                                 }
                                 cpu->use_psp = new_psp;
-                                if (cpu->tz_enabled) {
-                                    uint32_t *c = cpu->secure ? &cpu->control_s : &cpu->control_ns;
-                                    *c = val & 0x7u;   /* nPRIV | SPSEL | FPCA */
+                                if (__builtin_expect(cpu->idle.state == ARM_IDLE_DRY, 0) &&
+                                    ((*arm_control(cpu) ^ val) & 1u)) {
+                                    /* The loop proof does not compare CONTROL. */
+                                    arm_idle_dry_fail(cpu, ARM_IDLE_WHY_TRAP);
+                                    break;
                                 }
+                                /* nPRIV | SPSEL, and FPCA where the frame
+                                 * format of the security extension needs it */
+                                *arm_control(cpu) = val & (cpu->tz_enabled ? 0x7u : 0x3u);
+                                arm_update_access_checks(cpu);
                                 break;
                             }
                             case 0x0A: /* MSPLIM */
@@ -4502,14 +4632,14 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
         if (cpu->tz_enabled && cpu->secure_fault_pending) {
             cpu->secure_fault_pending = false;
 #ifdef DEBUG
-            if (!cpu->secure_fault_undo && cpu->bus_fault_pending) {
+            if (!cpu->secure_fault_undo && cpu->insn_fault) {
                 fprintf(stderr, "ARM bus refusal at 0x%08x lost to an "
                         "INVIS/INVEP SecureFault, PC=0x%08x\n",
                         cpu->bus_fault_addr, cpu->insn_snap.reg[ARM_PC]);
                 abort();
             }
 #endif
-            cpu->bus_fault_pending = false;
+            cpu->insn_fault = ARM_INSN_FAULT_NONE;
             if (cpu->secure_fault_undo) {
                 cpu->secure_fault_undo = false;
                 arm_insn_undo(cpu);
@@ -4517,36 +4647,9 @@ static int arm_step_interpreter(arm_cpu_t *cpu, int count) {
             arm_exception_entry(cpu, EXC_SECUREFAULT);
         }
 
-        /* A bus-side permission refusal during this instruction: precise
-         * BusFault. The instruction is undone — registers, flags and ITSTATE
-         * return to what they were before it, so the frame names the
-         * faulting instruction and a refused load leaves its destination
-         * untouched (measured on an nRF54L15). A handler that returns
-         * without patching the stacked PC re-executes it, as on silicon.
-         * Escalates to HardFault (HFSR.FORCED) while SHCSR.BUSFAULTENA is
-         * clear or when the BusFault priority cannot preempt the current
-         * execution priority (an active handler at the same or higher
-         * priority, BASEPRI, PRIMASK, FAULTMASK). AIRCR.PRIS is not
-         * modelled. */
-        else if (__builtin_expect(cpu->bus_fault_pending, 0)) {
-            cpu->bus_fault_pending = false;
-            arm_insn_undo(cpu);
-            cpu->cfsr |= ARM_CFSR_PRECISERR | ARM_CFSR_BFARVALID;
-            cpu->bfar = cpu->bus_fault_addr;
-            arm_nvic_t *nv = (arm_nvic_t *)cpu->nvic;
-            int exc = EXC_BUSFAULT;
-            if (nv && (!(nv->shcsr & ARM_SHCSR_BUSFAULTENA) ||
-                       arm_nvic_get_priority(nv, EXC_BUSFAULT) >=
-                       arm_nvic_execution_priority(nv))) {
-                exc = EXC_HARDFAULT;
-                cpu->hfsr |= ARM_HFSR_FORCED;
-            }
-            arm_exception_entry(cpu, exc);
-            /* The fault handler is active: an interrupt pended by the same
-             * transaction (the security unit's) is taken by the check below
-             * only if it can preempt the handler; at equal priority it waits,
-             * as on hardware. */
-            if (nv) nv->active_exception = exc;
+        /* A fault recorded by this instruction (arm_take_insn_fault). */
+        else if (__builtin_expect(cpu->insn_fault, 0)) {
+            arm_take_insn_fault(cpu);
         }
 
         /* System reset requested during this instruction (SYSRESETREQ or a
@@ -4902,6 +5005,7 @@ void arm_flash_changed(arm_cpu_t *cpu, uint32_t addr, uint32_t len) {
 }
 
 int arm_step(arm_cpu_t *cpu, int count) {
+    arm_update_access_checks(cpu);
     if (cpu->jit_cache_size == 0) return arm_step_interpreter(cpu, count);
 
     int remaining = count;
@@ -4910,14 +5014,14 @@ int arm_step(arm_cpu_t *cpu, int count) {
          * event or a pending IRQ must be taken at an instruction boundary,
          * and a block has no internal check; mid-IT-block execution needs the
          * interpreter's flag suppression; WFI and GDB are its business too. */
-        /* TrustZone: arm_tz_blocks() sits at the top of every mem_* helper,
-         * and the JIT's inline SRAM path bypasses it by design.  That is
-         * sound only because blocks never run Non-secure: arm_tz_blocks is
-         * inert while Secure (or with TZ absent), and no instruction in the
-         * compilable subset can change security state (SG/BXNS/BLXNS and
-         * exception entry/return are all interpreter-only), so gating entry
-         * here is exact.  Non-secure execution takes the interpreter, whose
-         * attribution checks and SecureFault recording are the reference.
+        /* Checked accesses: arm_access_blocks() sits at the top of every
+         * mem_* helper, and the JIT's inline SRAM path bypasses it by
+         * design.  That is sound only because no block runs while
+         * access_checked is set (Non-secure or unprivileged code), and no
+         * instruction in the compilable subset can set it (SG/BXNS/BLXNS,
+         * MSR and exception entry/return are all interpreter-only), so
+         * gating entry here is exact.  The interpreter's checks and fault
+         * recording are the reference.
          * Idle skip replays this dispatcher without running it: idle_probe
          * (arm_idle.c, via arm_idle_predict) mirrors this test (it repeats
          * the IT and flash-range checks; arm_idle_prove and arm_idle_safe
@@ -4928,7 +5032,7 @@ int arm_step(arm_cpu_t *cpu, int count) {
          * divergence only after the fact. */
         int interp_only = cpu->cpu_off || cpu->gdb_stub != NULL || cpu->dbg_count > 0 ||
                           (cpu->it_state & 0xF) != 0 ||
-                          (cpu->tz_enabled && !cpu->secure) ||
+                          cpu->access_checked ||
                           cpu->cycles >= cpu->next_event_cycle;
         if (!interp_only && cpu->nvic &&
             ((arm_nvic_t *)cpu->nvic)->has_pending)
@@ -5023,6 +5127,7 @@ void arm_flash_changed(arm_cpu_t *cpu, uint32_t addr, uint32_t len) {
 }
 
 int arm_step(arm_cpu_t *cpu, int count) {
+    arm_update_access_checks(cpu);
     return arm_step_interpreter(cpu, count);
 }
 
