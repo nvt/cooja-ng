@@ -197,17 +197,18 @@ def parse_csc(csc_path):
 
 
 def extract_radio_medium(sim_elem):
-    """Extract radio medium settings from <radiomedium> element."""
+    """Extract radio medium settings from <radiomedium> element.
+    Empty for a medium other than UDGM, which only --lax gets this far with:
+    its ranges mean nothing without a type, and the loader refuses them."""
     rm = sim_elem.find("radiomedium")
     if rm is None:
         return {}
 
     text = (rm.text or "").strip()
-    is_udgm = "UDGM" in text
+    if "UDGM" not in text:
+        return {}
 
-    result = {}
-    if is_udgm:
-        result["type"] = "udgm"
+    result = {"type": "udgm"}
 
     for tag, key in [
         ("transmitting_range", "tx_range"),

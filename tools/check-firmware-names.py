@@ -531,6 +531,23 @@ class Clean(FakeTree):
         self.assertKept(self.shipped)
 
 
+class RadioMedium(unittest.TestCase):
+    """--lax converts a .csc whose medium is not UDGM.  It wrote the ranges
+    without a "type", which fails to load."""
+
+    SIM = """<simulation><radiomedium>org.contikios.cooja.radiomediums.%s
+  <transmitting_range>50.0</transmitting_range></radiomedium></simulation>"""
+
+    def test_udgm_has_its_type(self):
+        self.assertEqual(
+            csc2json.extract_radio_medium(ET.fromstring(self.SIM % "UDGM")),
+            {"type": "udgm", "tx_range": 50.0})
+
+    def test_other_medium_is_left_out(self):
+        sim = ET.fromstring(self.SIM % "DirectedGraphMedium")
+        self.assertEqual(csc2json.extract_radio_medium(sim), {})
+
+
 class PrebuiltFirmware(FakeTree):
     """A Sky or Z1 mote type made from a prebuilt ELF names only a
     <firmware>, with no <source> to build.  Cooja loads that file as it is;

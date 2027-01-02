@@ -53,7 +53,8 @@ then, 0.x minor releases may adjust the CLI, config, and plugin ABI.
 - Three configs that loaded but did not run as written are now errors: two
   mote types with the same name (every node ran the first one's firmware),
   a radio medium without a `type` (its ranges were ignored), and more than
-  16 plugins (the rest were dropped).
+  16 plugins (the rest were dropped).  `csc2json.py --lax` leaves out a
+  radio medium other than UDGM; it wrote one without a `type`.
 
 ### Fixed
 - **A lossy medium delivers a frame whole or not at all.**  The bus advanced
